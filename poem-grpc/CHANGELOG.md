@@ -13,6 +13,8 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Upgrade to Poem 4 and require Rust 1.94. Update `poem-grpc` and `poem-grpc-build` together, then regenerate checked-in generated code. [Migration guide](../docs/migration-4.0.md)
 - Use the 0.6 runtime/build release line for generated APIs referring to Poem 4 types. Prost remains on 0.14; this release updates it to 0.14.4 and migrates the generator to Syn 3/prettyplease 0.3. [#1198](https://github.com/poem-web/poem/pull/1198)
 - The client fails a call with the code the gRPC spec gives its error instead of `Internal`: `Unavailable` if it can't reach the server or the connection breaks before the response arrives, and for a non-200 response without `grpc-status`, `Unauthenticated` (401), `PermissionDenied` (403), `Unimplemented` (404), `Unavailable` (429, 502, 503, 504), `Internal` (400) or `Unknown` (any other). A non-200 response with a `grpc-status` fails with that status instead, and a missing or invalid `grpc-status` is `Unknown`. Code matching on `Internal` for these errors needs updating.
+- `CompressionEncoding::DEFLATE` now uses the zlib format (RFC 1950), which is what `deflate` means in gRPC as in HTTP; it sent and expected a raw deflate stream, which other gRPC implementations can't read. A peer on an older `poem-grpc` can no longer exchange `deflate` messages with one on this version.
+- A server configured with `send_compressed` only compresses the response for a client that accepts the encoding, i.e. lists it in `grpc-accept-encoding`, as the gRPC spec requires; it used to compress every response, which a client without that encoding couldn't read. Clients now always send `grpc-accept-encoding`, with `identity` and the encodings set by `set_accept_compressed`, so set that on a client that should get compressed responses. A client on an older `poem-grpc`, which doesn't send the header, gets a compressed response only if it compresses its requests with the same encoding.
 
 ## Fixed
 
@@ -26,6 +28,10 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Percent-encode `%` in `grpc-message`, so a status message containing `%` (e.g. `code %41` or `10%AB`) is no longer decoded into different text or lost.
 - Keep a `grpc-message` that isn't validly encoded instead of dropping it: raw bytes and invalid escapes are kept, and invalid UTF-8 is replaced with U+FFFD, as the gRPC spec requires.
 - End a server response with an `Internal` status when one of its messages fails to encode. The message used to be skipped and the response ended with an OK status, so a streaming client silently missed it and a unary client reported `missing response message` instead of the encoder's error.
+- Accept `grpc-encoding: identity`, the name of no compression, in requests and responses instead of rejecting it as an unsupported encoding.
+- Send the `grpc-accept-encoding` header with the `Unimplemented` status of a request in an encoding the server doesn't accept, as the gRPC spec requires; it was set on the status but never sent. Servers now send it with every response of a method, listing `identity` and the encodings set by `accept_compressed`.
+- Fail with `Internal` instead of `Unimplemented`, as the gRPC spec requires, when a client receives a response in an encoding it doesn't accept, and, on clients and servers, when a received message has its Compressed-Flag set without a `grpc-encoding`. A Compressed-Flag other than 0 or 1 is `Internal` too, as in grpc-go. The status message names the unsupported encoding and the supported ones.
+- Don't send the `grpc-encoding` found in the metadata of a response a handler returns, or of a request a client sends, e.g. when a gateway forwards it: it declared uncompressed messages as compressed, which the receiver may reject. The `content-type` of a response is always that of the server's codec, too.
 
 ## Added
 

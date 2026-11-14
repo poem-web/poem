@@ -101,8 +101,12 @@ impl DataFrameDecoder {
         let compressed = match self.buf[0] {
             1 => true,
             0 => false,
-            compressed => Err(Status::new(Code::Unimplemented)
-                .with_message(format!("unsupported compressed flag: {compressed}")))?,
+            // The gRPC spec only knows 0 and 1, and names no code for the rest:
+            // the message is broken, which is `Internal` in grpc-go too.
+            flag => {
+                return Err(Status::new(Code::Internal)
+                    .with_message(format!("invalid compressed flag: {flag}")));
+            }
         };
 
         let len = u32::from_be_bytes(self.buf[1..5].try_into().unwrap()) as usize;
@@ -112,8 +116,8 @@ impl DataFrameDecoder {
 
             if compressed {
                 let compression = self.compression.ok_or_else(|| {
-                    Status::new(Code::Unimplemented)
-                        .with_message(format!("unsupported compressed flag: {compressed}"))
+                    Status::new(Code::Internal)
+                        .with_message("compressed message without a grpc-encoding")
                 })?;
                 let data = compression
                     .decode(&data)
