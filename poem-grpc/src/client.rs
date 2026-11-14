@@ -22,8 +22,9 @@ use crate::{
     compression::{accept_encoding_header, get_response_encoding},
     connector::HttpsConnector,
     encoding::{
-        RequestError, create_decode_response_body, create_encode_request_body,
-        create_encode_unary_request_body, decode_single_response_message, discard_body,
+        DEFAULT_MAX_DECODING_MESSAGE_SIZE, DEFAULT_MAX_ENCODING_MESSAGE_SIZE, RequestError,
+        create_decode_response_body, create_encode_request_body, create_encode_unary_request_body,
+        decode_single_response_message, discard_body,
     },
 };
 
@@ -183,7 +184,7 @@ impl ClientConfigBuilder {
     /// toward [`http2_max_local_error_reset_streams`](Self::http2_max_local_error_reset_streams).
     /// Raise it when many calls on one client are cancelled at once.
     ///
-    /// Default is the `h2` crate's, currently `50`.
+    /// Default is the `h2` crate's, currently `8192`.
     pub fn http2_max_concurrent_reset_streams(mut self, max: usize) -> Self {
         if let Ok(config) = &mut self.config {
             config.max_concurrent_reset_streams = Some(max);
@@ -215,6 +216,8 @@ pub struct GrpcClient {
     ep: Arc<dyn DynEndpoint<Output = HttpResponse> + 'static>,
     send_compressed: Option<CompressionEncoding>,
     accept_compressed: Arc<[CompressionEncoding]>,
+    max_decoding_message_size: usize,
+    max_encoding_message_size: usize,
 }
 
 impl GrpcClient {
@@ -224,6 +227,8 @@ impl GrpcClient {
             ep: create_client_endpoint(config),
             send_compressed: None,
             accept_compressed: Arc::new([]),
+            max_decoding_message_size: DEFAULT_MAX_DECODING_MESSAGE_SIZE,
+            max_encoding_message_size: DEFAULT_MAX_ENCODING_MESSAGE_SIZE,
         }
     }
 
@@ -244,6 +249,8 @@ impl GrpcClient {
             ep: Arc::new(ToDynEndpoint(ep.map_to_response())),
             send_compressed: None,
             accept_compressed: Arc::new([]),
+            max_decoding_message_size: DEFAULT_MAX_DECODING_MESSAGE_SIZE,
+            max_encoding_message_size: DEFAULT_MAX_ENCODING_MESSAGE_SIZE,
         }
     }
 
@@ -253,6 +260,14 @@ impl GrpcClient {
 
     pub fn set_accept_compressed(&mut self, encodings: impl Into<Arc<[CompressionEncoding]>>) {
         self.accept_compressed = encodings.into();
+    }
+
+    pub fn set_max_decoding_message_size(&mut self, limit: usize) {
+        self.max_decoding_message_size = limit;
+    }
+
+    pub fn set_max_encoding_message_size(&mut self, limit: usize) {
+        self.max_encoding_message_size = limit;
     }
 
     pub fn with<M>(mut self, middleware: M) -> Self
@@ -286,8 +301,13 @@ impl GrpcClient {
             &self.accept_compressed,
         );
         http_request.set_body(
-            create_encode_unary_request_body(codec.encoder(), message, self.send_compressed)
-                .await?,
+            create_encode_unary_request_body(
+                codec.encoder(),
+                message,
+                self.send_compressed,
+                self.max_encoding_message_size,
+            )
+            .await?,
         );
 
         let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
@@ -299,6 +319,7 @@ impl GrpcClient {
             resp.headers(),
             body,
             incoming_encoding,
+            self.max_decoding_message_size,
         )
         .await?;
         Ok(Response {
@@ -333,6 +354,7 @@ impl GrpcClient {
             codec.encoder(),
             message,
             self.send_compressed,
+            self.max_encoding_message_size,
             request_error.clone(),
         ));
 
@@ -346,6 +368,7 @@ impl GrpcClient {
                 resp.headers(),
                 body,
                 incoming_encoding,
+                self.max_decoding_message_size,
             )
             .await?;
             Ok(Response {
@@ -381,16 +404,26 @@ impl GrpcClient {
             &self.accept_compressed,
         );
         http_request.set_body(
-            create_encode_unary_request_body(codec.encoder(), message, self.send_compressed)
-                .await?,
+            create_encode_unary_request_body(
+                codec.encoder(),
+                message,
+                self.send_compressed,
+                self.max_encoding_message_size,
+            )
+            .await?,
         );
 
         let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
         let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
         let body = resp.take_body();
-        let stream =
-            create_decode_response_body(codec.decoder(), resp.headers(), body, incoming_encoding)?;
+        let stream = create_decode_response_body(
+            codec.decoder(),
+            resp.headers(),
+            body,
+            incoming_encoding,
+            self.max_decoding_message_size,
+        )?;
 
         Ok(Response {
             metadata: Metadata {
@@ -424,6 +457,7 @@ impl GrpcClient {
             codec.encoder(),
             message,
             self.send_compressed,
+            self.max_encoding_message_size,
             request_error.clone(),
         ));
 
@@ -437,6 +471,7 @@ impl GrpcClient {
                 resp.headers(),
                 body,
                 incoming_encoding,
+                self.max_decoding_message_size,
             )?;
 
             Ok(Response {

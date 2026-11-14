@@ -41,6 +41,9 @@ rustls = { workspace = true }
 thiserror.workspace = true
 fastrand = "2.5.0"
 http.workspace = true
+# Not used, only for its version: before 0.4.21, a server rejecting many calls
+# at once before their end closes the connection.
+h2 = "0.4.21"
 hyper = { version = "1.11.1", features = ["http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }
 http-body-util = "0.1.5"

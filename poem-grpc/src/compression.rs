@@ -107,6 +107,17 @@ impl CompressionEncoding {
         Ok(buf)
     }
 
+    /// Decompresses `data`, or returns `None` if that takes more than
+    /// `max_size` bytes, of which no more than one extra is produced.
+    pub(crate) async fn decode(&self, data: &[u8], max_size: usize) -> IoResult<Option<Vec<u8>>> {
+        // One byte more than allowed tells a message that is too large from
+        // one of exactly `max_size` bytes.
+        let limit = (max_size as u64).saturating_add(1);
+        let buf = self.decode_up_to(data, limit).await?;
+        Ok((buf.len() <= max_size).then_some(buf))
+    }
+
+    /// Decompresses the first `limit` bytes of `data`'s contents.
     #[allow(
         unreachable_code,
         unused_imports,
@@ -114,7 +125,7 @@ impl CompressionEncoding {
         unused_variables,
         unreachable_patterns
     )]
-    pub(crate) async fn decode(&self, data: &[u8]) -> IoResult<Vec<u8>> {
+    pub(crate) async fn decode_up_to(&self, data: &[u8], limit: u64) -> IoResult<Vec<u8>> {
         use tokio::io::AsyncReadExt;
 
         let mut buf = Vec::new();
@@ -123,24 +134,28 @@ impl CompressionEncoding {
             #[cfg(feature = "gzip")]
             CompressionEncoding::GZIP => {
                 async_compression::tokio::bufread::GzipDecoder::new(data)
+                    .take(limit)
                     .read_to_end(&mut buf)
                     .await?;
             }
             #[cfg(feature = "deflate")]
             CompressionEncoding::DEFLATE => {
                 async_compression::tokio::bufread::ZlibDecoder::new(data)
+                    .take(limit)
                     .read_to_end(&mut buf)
                     .await?;
             }
             #[cfg(feature = "brotli")]
             CompressionEncoding::BROTLI => {
                 async_compression::tokio::bufread::BrotliDecoder::new(data)
+                    .take(limit)
                     .read_to_end(&mut buf)
                     .await?;
             }
             #[cfg(feature = "zstd")]
             CompressionEncoding::ZSTD => {
                 async_compression::tokio::bufread::ZstdDecoder::new(data)
+                    .take(limit)
                     .read_to_end(&mut buf)
                     .await?;
             }
@@ -279,8 +294,8 @@ mod tests {
         for encoding in encodings {
             let compressed = encoding.encode(&data).await.unwrap();
             assert_ne!(compressed, data, "{encoding:?}");
-            let decompressed = encoding.decode(&compressed).await.unwrap();
-            assert_eq!(decompressed, data, "{encoding:?}");
+            let decompressed = encoding.decode(&compressed, usize::MAX).await.unwrap();
+            assert_eq!(decompressed, Some(data.clone()), "{encoding:?}");
             assert_eq!(encoding.as_str().parse(), Ok(encoding));
         }
     }
@@ -296,11 +311,12 @@ mod tests {
         let zlib = [
             0x78, 0x9c, 0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x06, 0x2c, 0x02, 0x15,
         ];
-        assert_eq!(deflate.decode(&zlib).await.unwrap(), b"hello");
+        let data = deflate.decode(&zlib, usize::MAX).await.unwrap();
+        assert_eq!(data.unwrap(), b"hello");
 
         // The same without the 2-byte header and the checksum.
         let raw = &zlib[2..zlib.len() - 4];
-        assert!(deflate.decode(raw).await.is_err());
+        assert!(deflate.decode(raw, usize::MAX).await.is_err());
 
         // A zlib header: the deflate method with a window of up to 32 KiB,
         // and a check value making the two bytes a multiple of 31.
