@@ -15,6 +15,7 @@ use crate::{
     Code, CompressionEncoding, Status, Streaming,
     client::BoxBody,
     codec::{Decoder, Encoder},
+    timeout::KnownError,
 };
 
 /// The default limit on the size of a received message, as in the other gRPC
@@ -374,13 +375,15 @@ pub(crate) async fn discard_body(body: Body) {
 ///
 /// The body is read up to the trailers even after an error, since the status
 /// is only known from them and dropping the body early resets the stream. A
-/// non-OK status in the trailers takes precedence over errors found locally.
+/// non-OK status in the trailers takes precedence over errors found locally,
+/// which are stored in `known_error` in the meantime.
 pub(crate) async fn decode_single_response_message<T: Decoder>(
     mut decoder: T,
     headers: &HeaderMap,
     body: Body,
     compression: Option<CompressionEncoding>,
     max_message_size: usize,
+    known_error: &KnownError,
 ) -> Result<T::Item, Status> {
     // check is trailers-only
     if let Some(status) = Status::from_headers(headers)? {
@@ -407,6 +410,7 @@ pub(crate) async fn decode_single_response_message<T: Decoder>(
                 if result.is_some() {
                     if matches!(result, Some(Ok(_))) && !data.is_empty() {
                         result = Some(Err(extra_response_message()));
+                        *known_error.lock().unwrap() = Some(extra_response_message());
                     }
                     discarded += data.len();
                     if discarded > MAX_DISCARDED_BYTES {
@@ -424,6 +428,9 @@ pub(crate) async fn decode_single_response_message<T: Decoder>(
                     Ok(None) => None,
                     Err(status) => Some(Err(status)),
                 };
+                if let Some(Err(status)) = &result {
+                    *known_error.lock().unwrap() = Some(status.clone());
+                }
                 continue;
             }
             Err(frame) => frame,
@@ -881,9 +888,15 @@ mod tests {
         );
         assert!(responses.next().await.is_none());
 
-        let res =
-            decode_single_response_message(I32Decoder, &HeaderMap::default(), body(), None, 3)
-                .await;
+        let res = decode_single_response_message(
+            I32Decoder,
+            &HeaderMap::default(),
+            body(),
+            None,
+            3,
+            &KnownError::default(),
+        )
+        .await;
         assert_resource_exhausted(res, "received message larger than max (4 vs. 3)");
     }
 

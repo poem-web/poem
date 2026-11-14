@@ -228,6 +228,18 @@ when choosing the request content type. Review custom codec/content-type matchin
 old/new JSON-codec clients and servers. `application/json` remains accepted.
 The Protobuf codec retains its existing content types.
 
+### Call deadlines (`grpc-timeout`)
+
+Servers now honor the `grpc-timeout` header of a request: when it expires, the
+handler or the response stream it returned is dropped, and the call fails with
+`DeadlineExceeded`. Spawn work that must be finished regardless. Forwarding the
+metadata of a request to a `poem-grpc` client call forwards its timeout as well.
+
+This uses the timer of the Tokio runtime. `#[tokio::main]` and `Runtime::new`
+enable it; a runtime from `tokio::runtime::Builder` needs `enable_all` or
+`enable_time`, without which every call with a `grpc-timeout` panics, on the
+server and on the client.
+
 ### Telling streaming calls from unary ones (`MethodType`)
 
 Requests now carry a `poem_grpc::MethodType` (`Unary`, `ClientStreaming`,

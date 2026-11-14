@@ -3,7 +3,10 @@ use std::{io::Error as IoError, sync::Arc};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http_body_util::BodyExt;
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper_util::{
+    client::legacy::{Client, connect::Connect},
+    rt::TokioExecutor,
+};
 use poem::{
     Endpoint, EndpointExt, IntoEndpoint, Middleware, Request as HttpRequest,
     Response as HttpResponse,
@@ -20,12 +23,13 @@ use crate::{
     Code, CompressionEncoding, Metadata, MethodType, Request, Response, Status, Streaming,
     codec::Codec,
     compression::{accept_encoding_header, get_response_encoding},
-    connector::HttpsConnector,
+    connector::{HttpsConnector, TrackedConnector, send_request},
     encoding::{
         DEFAULT_MAX_DECODING_MESSAGE_SIZE, DEFAULT_MAX_ENCODING_MESSAGE_SIZE, RequestError,
         create_decode_response_body, create_encode_request_body, create_encode_unary_request_body,
         decode_single_response_message, discard_body,
     },
+    timeout::{KnownError, call_with_deadline, deadline_from_headers, stream_with_deadline},
 };
 
 pub(crate) type BoxBody = http_body_util::combinators::BoxBody<Bytes, IoError>;
@@ -281,11 +285,34 @@ impl GrpcClient {
         self
     }
 
+    // Every call is bound by the deadline its `grpc-timeout` metadata gives it
+    // (see `Request::set_timeout`), counted from here: once it passes, the
+    // call's future or response stream is dropped, and the call fails with
+    // `DeadlineExceeded`. That resets the HTTP/2 stream, except that of a
+    // streaming request whose response has begun: hyper sends the rest of it.
+
     pub async fn unary<T: Codec>(
+        &self,
+        path: &str,
+        codec: T,
+        request: Request<T::Encode>,
+    ) -> Result<Response<T::Decode>, Status> {
+        let deadline = deadline_from_headers(&request.metadata.headers)?;
+        let known_error = KnownError::default();
+        call_with_deadline(
+            deadline,
+            &known_error,
+            self.call_unary(path, codec, request, &known_error),
+        )
+        .await
+    }
+
+    async fn call_unary<T: Codec>(
         &self,
         path: &str,
         mut codec: T,
         request: Request<T::Encode>,
+        known_error: &KnownError,
     ) -> Result<Response<T::Decode>, Status> {
         let Request {
             metadata,
@@ -312,7 +339,8 @@ impl GrpcClient {
 
         let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-        let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+        let incoming_encoding =
+            check_response(&mut resp, &self.accept_compressed, known_error).await?;
         let body = resp.take_body();
         let message = decode_single_response_message(
             codec.decoder(),
@@ -320,6 +348,7 @@ impl GrpcClient {
             body,
             incoming_encoding,
             self.max_decoding_message_size,
+            known_error,
         )
         .await?;
         Ok(Response {
@@ -333,8 +362,25 @@ impl GrpcClient {
     pub async fn client_streaming<T: Codec>(
         &self,
         path: &str,
+        codec: T,
+        request: Request<Streaming<T::Encode>>,
+    ) -> Result<Response<T::Decode>, Status> {
+        let deadline = deadline_from_headers(&request.metadata.headers)?;
+        let known_error = KnownError::default();
+        call_with_deadline(
+            deadline,
+            &known_error,
+            self.call_client_streaming(path, codec, request, &known_error),
+        )
+        .await
+    }
+
+    async fn call_client_streaming<T: Codec>(
+        &self,
+        path: &str,
         mut codec: T,
         request: Request<Streaming<T::Encode>>,
+        known_error: &KnownError,
     ) -> Result<Response<T::Decode>, Status> {
         let Request {
             metadata,
@@ -361,7 +407,8 @@ impl GrpcClient {
         let res = async {
             let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-            let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+            let incoming_encoding =
+                check_response(&mut resp, &self.accept_compressed, known_error).await?;
             let body = resp.take_body();
             let message = decode_single_response_message(
                 codec.decoder(),
@@ -369,6 +416,7 @@ impl GrpcClient {
                 body,
                 incoming_encoding,
                 self.max_decoding_message_size,
+                known_error,
             )
             .await?;
             Ok(Response {
@@ -387,8 +435,27 @@ impl GrpcClient {
     pub async fn server_streaming<T: Codec>(
         &self,
         path: &str,
+        codec: T,
+        request: Request<T::Encode>,
+    ) -> Result<Response<Streaming<T::Decode>>, Status> {
+        let deadline = deadline_from_headers(&request.metadata.headers)?;
+        let known_error = KnownError::default();
+        let mut resp = call_with_deadline(
+            deadline,
+            &known_error,
+            self.call_server_streaming(path, codec, request, &known_error),
+        )
+        .await?;
+        resp.message = stream_with_deadline(deadline, resp.message);
+        Ok(resp)
+    }
+
+    async fn call_server_streaming<T: Codec>(
+        &self,
+        path: &str,
         mut codec: T,
         request: Request<T::Encode>,
+        known_error: &KnownError,
     ) -> Result<Response<Streaming<T::Decode>>, Status> {
         let Request {
             metadata,
@@ -415,7 +482,8 @@ impl GrpcClient {
 
         let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-        let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+        let incoming_encoding =
+            check_response(&mut resp, &self.accept_compressed, known_error).await?;
         let body = resp.take_body();
         let stream = create_decode_response_body(
             codec.decoder(),
@@ -436,8 +504,27 @@ impl GrpcClient {
     pub async fn bidirectional_streaming<T: Codec>(
         &self,
         path: &str,
+        codec: T,
+        request: Request<Streaming<T::Encode>>,
+    ) -> Result<Response<Streaming<T::Decode>>, Status> {
+        let deadline = deadline_from_headers(&request.metadata.headers)?;
+        let known_error = KnownError::default();
+        let mut resp = call_with_deadline(
+            deadline,
+            &known_error,
+            self.call_bidirectional_streaming(path, codec, request, &known_error),
+        )
+        .await?;
+        resp.message = stream_with_deadline(deadline, resp.message);
+        Ok(resp)
+    }
+
+    async fn call_bidirectional_streaming<T: Codec>(
+        &self,
+        path: &str,
         mut codec: T,
         request: Request<Streaming<T::Encode>>,
+        known_error: &KnownError,
     ) -> Result<Response<Streaming<T::Decode>>, Status> {
         let Request {
             metadata,
@@ -464,7 +551,8 @@ impl GrpcClient {
         let res = async {
             let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-            let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+            let incoming_encoding =
+                check_response(&mut resp, &self.accept_compressed, known_error).await?;
             let body = resp.take_body();
             let stream = create_decode_response_body(
                 codec.decoder(),
@@ -498,10 +586,11 @@ impl GrpcClient {
 
 /// Rejects a response that is not a gRPC response the client can decode, and
 /// returns its message encoding otherwise. A rejected body is discarded first,
-/// since dropping it unread resets the stream.
+/// since dropping it unread resets the stream, with the error in `known_error`.
 async fn check_response(
     resp: &mut HttpResponse,
     accept_compressed: &[CompressionEncoding],
+    known_error: &KnownError,
 ) -> Result<Option<CompressionEncoding>, Status> {
     let res = if resp.status() != StatusCode::OK {
         // The HTTP status only stands for the call's status without a
@@ -519,7 +608,8 @@ async fn check_response(
     } else {
         get_response_encoding(resp.headers(), accept_compressed)
     };
-    if res.is_err() {
+    if let Err(status) = &res {
+        *known_error.lock().unwrap() = Some(status.clone());
         discard_body(resp.take_body()).await;
     }
     res
@@ -629,6 +719,17 @@ fn create_client_endpoint(
     config: ClientConfig,
 ) -> Arc<dyn DynEndpoint<Output = HttpResponse> + 'static> {
     let mut config = config;
+    let connector = HttpsConnector::new(config.tls_config.take());
+    create_client_endpoint_with(config, connector)
+}
+
+fn create_client_endpoint_with<C>(
+    config: ClientConfig,
+    connector: C,
+) -> Arc<dyn DynEndpoint<Output = HttpResponse> + 'static>
+where
+    TrackedConnector<C>: Connect + Clone + Send + Sync + 'static,
+{
     let mut builder = Client::builder(TokioExecutor::new());
     builder
         .http2_only(true)
@@ -639,7 +740,7 @@ fn create_client_endpoint(
     if let Some(max) = config.max_local_error_reset_streams {
         builder.http2_max_local_error_reset_streams(max);
     }
-    let cli = builder.build(HttpsConnector::new(config.tls_config.take()));
+    let cli = builder.build(TrackedConnector(connector));
 
     let origin = config.origin.as_ref().and_then(origin_header);
     let config = Arc::new(config);
@@ -677,8 +778,7 @@ fn create_client_endpoint(
 
             // Failing to send the request or to read its response: the server
             // can't be reached, or the connection broke.
-            let resp = cli
-                .request(request)
+            let resp = send_request(&cli, request)
                 .await
                 .map_err(|err| poem::Error::new(err, StatusCode::SERVICE_UNAVAILABLE))?;
             let (parts, body) = resp.into_parts();
@@ -693,7 +793,11 @@ fn create_client_endpoint(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        task::{Context, Poll},
+        time::{Duration, Instant},
+    };
 
     use bytes::{BufMut, BytesMut};
     use futures_util::StreamExt;
@@ -1416,6 +1520,303 @@ mod tests {
             .await;
             let expected = Some("identity, gzip, zstd".to_string());
             assert_eq!(sent, [expected.clone(), expected]);
+        }
+    }
+
+    /// A client whose server responds `7` after `delay`, then, when
+    /// streaming, with `7` again after every `delay`, and the `grpc-timeout`
+    /// headers it received.
+    fn slow_client(
+        delay: std::time::Duration,
+    ) -> (GrpcClient, Arc<std::sync::Mutex<Vec<Option<String>>>>) {
+        let timeouts = Arc::new(std::sync::Mutex::new(vec![]));
+        let cli = GrpcClient::from_endpoint(poem::endpoint::make({
+            let timeouts = timeouts.clone();
+            move |req: HttpRequest| {
+                let timeout = req.header("grpc-timeout").map(str::to_string);
+                timeouts.lock().unwrap().push(timeout);
+                let streaming = req.uri().path().ends_with("ServerStreaming");
+                async move {
+                    tokio::time::sleep(delay).await;
+                    let body = if streaming {
+                        let frames = futures_util::stream::unfold((), move |()| async move {
+                            tokio::time::sleep(delay).await;
+                            Some((Ok::<_, IoError>(Frame::data(data_frame(7))), ()))
+                        });
+                        BodyExt::boxed(StreamBody::new(frames)).into()
+                    } else {
+                        ok_response()
+                    };
+                    HttpResponse::builder()
+                        .content_type("application/grpc")
+                        .body(body)
+                }
+            }
+        }));
+        (cli, timeouts)
+    }
+
+    fn request_with_timeout(timeout: std::time::Duration) -> Request<TestMsg> {
+        let mut request = Request::new(TestMsg { value: 1 });
+        request.set_timeout(timeout);
+        request
+    }
+
+    const MILLIS: fn(u64) -> std::time::Duration = std::time::Duration::from_millis;
+
+    /// A call that takes longer than its timeout fails with
+    /// `DeadlineExceeded` when it expires, and one that doesn't is not
+    /// affected. The timeout is sent to the server.
+    #[tokio::test(start_paused = true)]
+    async fn call_timeout() {
+        let codec = ProstCodec::<TestMsg, TestMsg>::default;
+        let (cli, timeouts) = slow_client(MILLIS(200));
+
+        let start = tokio::time::Instant::now();
+        let status = cli
+            .unary(
+                "/test.Test/Unary",
+                codec(),
+                request_with_timeout(MILLIS(150)),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(status.message(), Some("deadline exceeded"));
+        assert_eq!(start.elapsed(), MILLIS(150));
+
+        let mut request =
+            Request::new_streaming(futures_util::stream::iter(vec![Ok(TestMsg { value: 1 })]));
+        request.set_timeout(MILLIS(150));
+        let start = tokio::time::Instant::now();
+        let status = cli
+            .client_streaming("/test.Test/ClientStreaming", codec(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(start.elapsed(), MILLIS(150));
+
+        let resp = cli
+            .unary(
+                "/test.Test/Unary",
+                codec(),
+                request_with_timeout(MILLIS(250)),
+            )
+            .await;
+        assert_eq!(resp.unwrap().into_inner().value, 7);
+
+        // No timeout, no header.
+        assert_eq!(unary(&cli).await.unwrap(), 7);
+
+        let timeouts: Vec<_> = timeouts.lock().unwrap().clone();
+        assert_eq!(
+            timeouts,
+            [
+                Some("150000u".to_string()),
+                Some("150000u".to_string()),
+                Some("250000u".to_string()),
+                None
+            ]
+        );
+    }
+
+    /// The timeout of a call with a streaming response runs until the
+    /// stream's end: the messages received by then are followed by
+    /// `DeadlineExceeded`.
+    #[tokio::test(start_paused = true)]
+    async fn streaming_call_timeout() {
+        let codec = ProstCodec::<TestMsg, TestMsg>::default;
+        let (cli, _) = slow_client(MILLIS(100));
+
+        // Expires before the response starts.
+        let res = cli
+            .server_streaming(
+                "/test.Test/ServerStreaming",
+                codec(),
+                request_with_timeout(MILLIS(50)),
+            )
+            .await;
+        assert_eq!(res.err().unwrap().code(), Code::DeadlineExceeded);
+
+        // Expires in the middle of it.
+        let start = tokio::time::Instant::now();
+        let mut stream = cli
+            .server_streaming(
+                "/test.Test/ServerStreaming",
+                codec(),
+                request_with_timeout(MILLIS(350)),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stream.next().await.unwrap().unwrap().value, 7);
+        assert_eq!(stream.next().await.unwrap().unwrap().value, 7);
+        let status = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+        assert_eq!(start.elapsed(), MILLIS(350));
+        assert!(stream.next().await.is_none());
+
+        let mut request =
+            Request::new_streaming(futures_util::stream::iter(vec![Ok(TestMsg { value: 1 })]));
+        request.set_timeout(MILLIS(50));
+        let res = cli
+            .bidirectional_streaming("/test.Test/BidirectionalStreaming", codec(), request)
+            .await;
+        assert_eq!(res.err().unwrap().code(), Code::DeadlineExceeded);
+    }
+
+    /// `grpc-timeout` set as metadata is a timeout too, and a malformed one
+    /// fails the call before it is sent.
+    #[tokio::test(start_paused = true)]
+    async fn timeout_from_metadata() {
+        let codec = ProstCodec::<TestMsg, TestMsg>::default;
+        let (cli, timeouts) = slow_client(MILLIS(200));
+
+        let mut request = Request::new(TestMsg { value: 1 });
+        request.metadata_mut().insert("grpc-timeout", "100m");
+        let status = cli
+            .unary("/test.Test/Unary", codec(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
+
+        let mut request = Request::new(TestMsg { value: 1 });
+        request.metadata_mut().insert("grpc-timeout", "100ms");
+        let status = cli
+            .unary("/test.Test/Unary", codec(), request)
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), Some("malformed grpc-timeout: 100ms"));
+
+        assert_eq!(*timeouts.lock().unwrap(), [Some("100m".to_string())]);
+    }
+
+    /// Connects like [`HttpsConnector`], after `delay`.
+    #[derive(Clone)]
+    struct SlowConnector {
+        delay: Duration,
+        attempts: Arc<AtomicUsize>,
+    }
+
+    impl tower_service::Service<Uri> for SlowConnector {
+        type Response = <HttpsConnector as tower_service::Service<Uri>>::Response;
+        type Error = IoError;
+        type Future = futures_util::future::BoxFuture<'static, Result<Self::Response, IoError>>;
+
+        fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<Result<(), IoError>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, uri: Uri) -> Self::Future {
+            self.attempts.fetch_add(1, Ordering::SeqCst);
+            let delay = self.delay;
+            Box::pin(async move {
+                tokio::time::sleep(delay).await;
+                HttpsConnector::new(None).call(uri).await
+            })
+        }
+    }
+
+    /// A client that takes `delay` to connect to a server that answers every
+    /// call with a message, and the number of its connection attempts.
+    async fn slow_to_connect(delay: Duration) -> (GrpcClient, Arc<AtomicUsize>) {
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        tokio::spawn(
+            Server::new_with_acceptor(acceptor).run(poem::endpoint::make(|_| async {
+                HttpResponse::builder()
+                    .content_type("application/grpc")
+                    .body(grpc_response(vec![data_frame(7)], "0", Default::default()))
+            })),
+        );
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let connector = SlowConnector {
+            delay,
+            attempts: attempts.clone(),
+        };
+        let config = ClientConfig::builder()
+            .uri(format!("http://{addr}"))
+            .build()
+            .unwrap();
+        let mut cli = GrpcClient::from_endpoint(poem::endpoint::make_sync(|_| ()));
+        cli.ep = create_client_endpoint_with(config, connector);
+        (cli, attempts)
+    }
+
+    async fn call_with_timeout(cli: &GrpcClient, millis: u64) -> Result<i32, Status> {
+        let mut request = Request::new(TestMsg { value: 1 });
+        request.set_timeout(Duration::from_millis(millis));
+        cli.unary(
+            "/test.Test/Unary",
+            ProstCodec::<TestMsg, TestMsg>::default(),
+            request,
+        )
+        .await
+        .map(|resp| resp.into_inner().value)
+    }
+
+    /// A call that runs out of time while it opens the connection doesn't fail
+    /// the others that wait for it.
+    #[tokio::test]
+    async fn expired_call_leaves_connection_to_others() {
+        let (cli, attempts) = slow_to_connect(Duration::from_millis(300)).await;
+        let (short, long) =
+            tokio::join!(call_with_timeout(&cli, 50), call_with_timeout(&cli, 30_000));
+        assert_eq!(short.unwrap_err().code(), Code::DeadlineExceeded);
+        assert_eq!(long.unwrap(), 7);
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// Calls whose timeout is shorter than it takes to connect get a
+    /// connection in the end.
+    #[tokio::test]
+    async fn short_calls_connect_in_the_end() {
+        let (cli, attempts) = slow_to_connect(Duration::from_millis(300)).await;
+        let start = Instant::now();
+        while let Err(status) = call_with_timeout(&cli, 100).await {
+            assert_eq!(status.code(), Code::DeadlineExceeded);
+            assert!(start.elapsed() < Duration::from_secs(10), "never connects");
+        }
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    /// The error of a call is known before the rest of its response is read:
+    /// a deadline that passes in the meantime doesn't replace it.
+    #[tokio::test]
+    async fn known_error_outlives_deadline() {
+        let stalled = |data: Vec<Bytes>| {
+            let frames = futures_util::stream::iter(data)
+                .map(|data| Ok::<_, IoError>(Frame::data(data)))
+                .chain(futures_util::stream::pending());
+            Body::from(BodyExt::boxed(StreamBody::new(
+                sync_wrapper::SyncStream::new(frames),
+            )))
+        };
+        for (status, encoding, data, code) in [
+            (404, "identity", vec![], Code::Unimplemented),
+            (200, "gzip", vec![data_frame(7)], Code::Internal),
+            (
+                200,
+                "identity",
+                vec![Bytes::from_static(&[0, 0, 0, 0, 2, 0xff, 0xff])],
+                Code::Internal,
+            ),
+        ] {
+            let cli = GrpcClient::from_endpoint(poem::endpoint::make_sync(move |_| {
+                HttpResponse::builder()
+                    .status(StatusCode::from_u16(status).unwrap())
+                    .content_type("application/grpc")
+                    .header("grpc-encoding", encoding)
+                    .body(stalled(data.clone()))
+            }));
+            let start = Instant::now();
+            let err = call_with_timeout(&cli, 200).await.unwrap_err();
+            assert_eq!(err.code(), code, "{err:?}");
+            assert!(start.elapsed() < Duration::from_secs(10));
         }
     }
 }
