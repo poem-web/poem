@@ -224,5 +224,9 @@ pub mod __private {
     pub use serde;
     pub use serde_json;
 
-    pub use crate::{auth::CheckerReturn, base::UrlQuery, path_util::join_path};
+    pub use crate::{
+        auth::CheckerReturn,
+        base::UrlQuery,
+        path_util::{ParameterBinding, join_path, resolve_parameter_names},
+    };
 }

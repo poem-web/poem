@@ -248,6 +248,7 @@ fn generate_operation(
     };
     RemoveLifetime.visit_type_mut(&mut res_ty);
 
+    let mut parameter_bindings = Vec::new();
     let mut extract_arg_names = Vec::new();
     let mut parse_args = Vec::new();
     let mut use_args = Vec::new();
@@ -301,28 +302,19 @@ fn generate_operation(
         let extract_arg_name = format_ident!("p{}_name", i, span = Span::mixed_site());
         let path_param_name = if let Some(name) = path_param_names.get(param_name.as_str()) {
             quote! { ::std::option::Option::Some(#name) }
-        } else if prefix_path.is_some() {
-            // The router keeps the names of captures in a shared prefix.
-            quote! {
-                ::std::iter::Iterator::any(&mut #route_prefix.split('/'), |segment| {
-                    segment.strip_prefix(':').and_then(|name| {
-                        ::std::iter::Iterator::next(&mut name.split(['<', '*']))
-                    }) == ::std::option::Option::Some(#param_name)
-                }).then_some(#param_name)
-            }
         } else {
             quote! { ::std::option::Option::None }
         };
-        extract_arg_names.push(quote! {
-            let #extract_arg_name = if ::std::matches!(
-                <#arg_ty as #crate_name::ApiExtractor>::param_in(),
-                ::std::option::Option::Some(#crate_name::registry::MetaParamIn::Path)
-            ) {
-                let positional_name = ::std::iter::Iterator::next(&mut path_param_names).unwrap_or(#param_name);
-                #path_param_name.unwrap_or(positional_name)
-            } else {
-                #param_name
-            };
+        extract_arg_names.push(extract_arg_name.clone());
+        parameter_bindings.push(quote! {
+            #crate_name::__private::ParameterBinding {
+                name: #param_name,
+                suffix_capture: #path_param_name,
+                is_path: ::std::matches!(
+                    <#arg_ty as #crate_name::ApiExtractor>::param_in(),
+                    ::std::option::Option::Some(#crate_name::registry::MetaParamIn::Path)
+                ),
+            }
         });
         use_args.push(pname.clone());
 
@@ -517,11 +509,19 @@ fn generate_operation(
     let bind_extract_arg_names = if extract_arg_names.is_empty() {
         quote!()
     } else {
-        // Retain positional lookup for arguments without a matching capture name.
-        let names = (0..parse_args.len()).map(|index| format!("param{index}"));
+        let prefix = if prefix_path.is_some() {
+            quote!(#route_prefix)
+        } else {
+            quote!("")
+        };
+        let capture_count = path_param_names.len().max(extract_arg_names.len());
+        let names = (0..capture_count).map(|index| format!("param{index}"));
         quote! {
-            let mut path_param_names = ::std::iter::IntoIterator::into_iter([#(#names),*]);
-            #(#extract_arg_names)*
+            let [#(#extract_arg_names),*] = #crate_name::__private::resolve_parameter_names(
+                [#(#parameter_bindings),*],
+                &[#(#names),*],
+                #prefix,
+            );
         }
     };
 
