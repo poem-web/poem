@@ -671,6 +671,151 @@ async fn issue_948() {
 }
 
 #[tokio::test]
+async fn path_alias() {
+    use poem_openapi::param::Path as ApiPath;
+
+    struct Api;
+
+    #[OpenApi]
+    impl Api {
+        #[oai(path = "/users/:user_id", method = "get")]
+        async fn user(&self, ApiPath(user_id): ApiPath<String>) -> PlainText<String> {
+            PlainText(user_id)
+        }
+    }
+
+    let client = TestClient::new(OpenApiService::new(Api, "test", "1.0"));
+    let res = client.get("/users/alice").send().await;
+    res.assert_status_is_ok();
+    res.assert_text("alice").await;
+}
+
+#[tokio::test]
+async fn path_extractor_order() {
+    struct Api;
+
+    #[OpenApi]
+    impl Api {
+        #[oai(path = "/users/:user_id/posts/:post_id", method = "get")]
+        async fn post(
+            &self,
+            #[oai(name = "post_id")] Path(post): Path<String>,
+            Query(user_id): Query<String>,
+            #[oai(name = "user_id")] Path(user): Path<String>,
+        ) -> PlainText<String> {
+            PlainText(format!("{user}:{post}:{user_id}"))
+        }
+    }
+
+    let client = TestClient::new(OpenApiService::new(Api, "test", "1.0"));
+    let res = client
+        .get("/users/alice/posts/123")
+        .query("user_id", &"bob")
+        .send()
+        .await;
+    res.assert_status_is_ok();
+    res.assert_text("alice:123:bob").await;
+}
+
+#[tokio::test]
+async fn path_extractor_mixes_named_and_positional() {
+    struct Api;
+
+    #[OpenApi]
+    impl Api {
+        #[oai(path = "/:first/:second", method = "get")]
+        async fn values(
+            &self,
+            Path(second): Path<String>,
+            Path(legacy): Path<String>,
+        ) -> PlainText<String> {
+            PlainText(format!("{second}:{legacy}"))
+        }
+    }
+
+    let client = TestClient::new(OpenApiService::new(Api, "test", "1.0"));
+    let res = client.get("/red/blue").send().await;
+    res.assert_status_is_ok();
+    res.assert_text("blue:red").await;
+}
+
+#[tokio::test]
+async fn path_parameter_in_prefix() {
+    const PREFIX: &str = "/users/:user_id";
+
+    struct Api;
+
+    #[OpenApi(prefix_path = PREFIX)]
+    impl Api {
+        #[oai(path = "/posts/:post_id", method = "get")]
+        async fn post(
+            &self,
+            Path(user_id): Path<String>,
+            Path(post_id): Path<String>,
+        ) -> PlainText<String> {
+            PlainText(format!("{user_id}:{post_id}"))
+        }
+
+        #[oai(path = "/notes/:note_id", method = "get")]
+        async fn note(
+            &self,
+            Path(user_id): Path<String>,
+            Path(note): Path<String>,
+        ) -> PlainText<String> {
+            PlainText(format!("{user_id}:{note}"))
+        }
+    }
+
+    let client = TestClient::new(OpenApiService::new(Api, "test", "1.0"));
+    let res = client.get("/users/alice/posts/123").send().await;
+    res.assert_status_is_ok();
+    res.assert_text("alice:123").await;
+    let res = client.get("/users/alice/notes/321").send().await;
+    res.assert_status_is_ok();
+    res.assert_text("alice:321").await;
+}
+
+#[tokio::test]
+async fn path_parameter_in_embedded_prefix() {
+    struct Api;
+
+    #[OpenApi(prefix_path = "/v:version")]
+    impl Api {
+        #[oai(path = "/users/:user_id", method = "get")]
+        async fn user(
+            &self,
+            Path(version): Path<u32>,
+            Path(user_id): Path<String>,
+        ) -> PlainText<String> {
+            PlainText(format!("{version}:{user_id}"))
+        }
+    }
+
+    let client = TestClient::new(OpenApiService::new(Api, "test", "1.0"));
+    let res = client.get("/v2/users/alice").send().await;
+    res.assert_status_is_ok();
+    res.assert_text("2:alice").await;
+}
+
+#[tokio::test]
+async fn path_parameter_keeps_legacy_prefix_name() {
+    struct Api;
+
+    #[OpenApi(prefix_path = "/users/:param0")]
+    impl Api {
+        #[oai(path = "/", method = "get")]
+        async fn user(&self, Path(user_id): Path<String>) -> PlainText<String> {
+            PlainText(user_id)
+        }
+    }
+
+    let client = TestClient::new(OpenApiService::new(Api, "test", "1.0"));
+    let res = client.get("/users/alice").send().await;
+    res.assert_status_is_ok();
+    res.assert_text("alice").await;
+}
+
+#[tokio::test]
 async fn returning_borrowed_value() {
     struct Api {
         value1: i32,

@@ -123,6 +123,21 @@ fn parse_path_segments(path: &[u8]) -> Result<Vec<RawSegment<'_>>, ()> {
     Ok(segments)
 }
 
+pub(in crate::route) fn path_parameter_names(path: &str) -> impl Iterator<Item = &str> {
+    parse_path_segments(path.as_bytes())
+        .into_iter()
+        .flatten()
+        .filter_map(|segment| {
+            let name = match segment {
+                RawSegment::Param(name)
+                | RawSegment::CatchAll(Some(name))
+                | RawSegment::Regex(Some(name), _) => name,
+                _ => return None,
+            };
+            std::str::from_utf8(name).ok()
+        })
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum NodeType {
     Root,

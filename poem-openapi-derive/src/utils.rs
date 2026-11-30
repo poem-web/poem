@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 
 use darling::{FromMeta, util::SpannedValue};
 use proc_macro_crate::{FoundCrate, crate_name};
@@ -107,15 +107,16 @@ pub(crate) fn parse_oai_attrs<T: FromMeta>(attrs: &[Attribute]) -> GeneratorResu
     Ok(None)
 }
 
-pub(crate) fn convert_oai_path(path: &SpannedValue<String>) -> Result<(String, String)> {
+pub(crate) fn convert_oai_path(
+    path: &SpannedValue<String>,
+) -> Result<(String, String, HashMap<&str, String>)> {
     if !path.starts_with('/') {
         return Err(Error::new(path.span(), "The path must start with '/'."));
     }
 
     let mut oai_path = String::new();
     let mut new_path = String::new();
-    let mut vars = HashSet::new();
-    let mut param_count = 0;
+    let mut vars = HashMap::new();
 
     for s in path.split('/') {
         if s.is_empty() {
@@ -127,11 +128,11 @@ pub(crate) fn convert_oai_path(path: &SpannedValue<String>) -> Result<(String, S
             oai_path.push_str(var);
             oai_path.push('}');
 
+            let route_name = format!("param{}", vars.len());
             new_path.push_str("/:");
-            new_path.push_str(&format!("param{param_count}"));
-            param_count += 1;
+            new_path.push_str(&route_name);
 
-            if !vars.insert(var) {
+            if vars.insert(var, route_name).is_some() {
                 return Err(Error::new(
                     path.span(),
                     format!("Repeated path variable `{}`.", &s[1..]),
@@ -154,7 +155,7 @@ pub(crate) fn convert_oai_path(path: &SpannedValue<String>) -> Result<(String, S
         new_path += "/";
     }
 
-    Ok((oai_path, new_path))
+    Ok((oai_path, new_path, vars))
 }
 
 pub(crate) struct RemoveLifetime;

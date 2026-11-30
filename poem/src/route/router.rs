@@ -7,7 +7,10 @@ use crate::{
     endpoint::BoxEndpoint,
     error::{NotFoundError, ParsePathError, RouteError},
     http::{Uri, uri::PathAndQuery},
-    route::{check_result, internal::radix_tree::RadixTree},
+    route::{
+        check_result,
+        internal::radix_tree::{RadixTree, path_parameter_names},
+    },
 };
 
 #[derive(Debug, Clone, Copy)]
@@ -134,6 +137,12 @@ impl Route {
     /// Create a new routing object.
     pub fn new() -> Route {
         Default::default()
+    }
+
+    /// Returns the names of the parameters in a route pattern.
+    #[doc(hidden)]
+    pub fn path_parameter_names(path: &str) -> impl Iterator<Item = &str> {
+        path_parameter_names(path)
     }
 
     /// Add an [Endpoint] to the specified path.

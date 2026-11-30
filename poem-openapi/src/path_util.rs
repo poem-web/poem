@@ -1,3 +1,5 @@
+use poem::Route;
+
 fn normalize_path(path: &str) -> String {
     if path.is_empty() {
         "/".to_string()
@@ -22,6 +24,49 @@ pub fn join_path(base: &str, path: &str) -> String {
     } else {
         base + &path
     }
+}
+
+#[doc(hidden)]
+pub struct ParameterBinding {
+    pub name: &'static str,
+    pub suffix_capture: Option<&'static str>,
+    pub is_path: bool,
+}
+
+#[doc(hidden)]
+pub fn resolve_parameter_names<const N: usize>(
+    bindings: [ParameterBinding; N],
+    positional_names: &[&'static str],
+    prefix: &str,
+) -> [&'static str; N] {
+    let prefix_captures = Route::path_parameter_names(prefix).collect::<Vec<_>>();
+    // Resolve named captures before assigning the remaining ones by position.
+    let named_captures = bindings.each_ref().map(|binding| {
+        if binding.is_path {
+            binding.suffix_capture.or_else(|| {
+                prefix_captures
+                    .contains(&binding.name)
+                    .then_some(binding.name)
+            })
+        } else {
+            None
+        }
+    });
+    let mut positional = positional_names
+        .iter()
+        .copied()
+        .filter(|name| !named_captures.contains(&Some(*name)));
+
+    std::array::from_fn(|index| {
+        let binding = &bindings[index];
+        if binding.is_path {
+            named_captures[index]
+                .or_else(|| positional.next())
+                .unwrap_or(binding.name)
+        } else {
+            binding.name
+        }
+    })
 }
 
 #[cfg(test)]

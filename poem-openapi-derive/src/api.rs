@@ -1,5 +1,5 @@
 use darling::{FromMeta, util::SpannedValue};
-use proc_macro2::{Ident, TokenStream};
+use proc_macro2::{Ident, Span, TokenStream};
 use quote::{format_ident, quote};
 use syn::{
     Error, Expr, FnArg, ImplItem, ImplItemFn, ItemImpl, Pat, Path, ReceiverKind, ReturnType, Type,
@@ -202,14 +202,18 @@ fn generate_operation(
     let description = optional_literal(&description);
     let tags = api_args.common_tags.iter().chain(&tags);
     let prefix_path = &api_args.prefix_path;
-    let (oai_path, new_path) = convert_oai_path(&path)?;
+    let (oai_path, new_path, path_param_names) = convert_oai_path(&path)?;
     let oai_path = prefix_path
         .as_ref()
         .map(|prefix| quote! { #crate_name::__private::join_path(#prefix, #oai_path) })
         .unwrap_or_else(|| quote! { ::std::string::ToString::to_string(#oai_path) });
+    let route_prefix = Ident::new("route_prefix", Span::mixed_site());
+    let bind_route_prefix = prefix_path
+        .as_ref()
+        .map(|prefix| quote! { let #route_prefix: &str = #prefix; });
     let new_path: TokenStream = prefix_path
         .as_ref()
-        .map(|prefix| quote! { #crate_name::__private::join_path(#prefix, #new_path) })
+        .map(|_| quote! { #crate_name::__private::join_path(#route_prefix, #new_path) })
         .unwrap_or_else(|| quote! { ::std::string::ToString::to_string(#new_path) });
 
     if item_method.sig.inputs.is_empty() {
@@ -244,13 +248,13 @@ fn generate_operation(
     };
     RemoveLifetime.visit_type_mut(&mut res_ty);
 
+    let mut parameter_bindings = Vec::new();
+    let mut extract_arg_names = Vec::new();
     let mut parse_args = Vec::new();
     let mut use_args = Vec::new();
     let mut request_meta = Vec::new();
     let mut params_meta = Vec::new();
     let mut security = Vec::new();
-
-    let mut path_param_count = 0;
 
     for i in 1..item_method.sig.inputs.len() {
         let arg = &mut item_method.sig.inputs[i];
@@ -283,13 +287,6 @@ fn generate_operation(
                 return Err(Error::new_spanned(item_method, "Invalid method definition.").into());
             }
         };
-        let is_path = match &*arg_ty {
-            syn::Type::Path(syn::TypePath { path, .. }) => {
-                path.segments.iter().any(|v| v.ident == "Path")
-            }
-            _ => false,
-        };
-
         RemoveLifetime.visit_type_mut(&mut arg_ty);
 
         let pname = format_ident!("p{}", i);
@@ -302,13 +299,23 @@ fn generate_operation(
             .or(ignore_case)
             .or(api_args.ignore_case)
             .unwrap_or(false);
-        let extract_param_name = if is_path {
-            let n = format!("param{path_param_count}");
-            path_param_count += 1;
-            n
+        let extract_arg_name = format_ident!("p{}_name", i, span = Span::mixed_site());
+        let path_param_name = if let Some(name) = path_param_names.get(param_name.as_str()) {
+            quote! { ::std::option::Option::Some(#name) }
         } else {
-            param_name.clone()
+            quote! { ::std::option::Option::None }
         };
+        extract_arg_names.push(extract_arg_name.clone());
+        parameter_bindings.push(quote! {
+            #crate_name::__private::ParameterBinding {
+                name: #param_name,
+                suffix_capture: #path_param_name,
+                is_path: ::std::matches!(
+                    <#arg_ty as #crate_name::ApiExtractor>::param_in(),
+                    ::std::option::Option::Some(#crate_name::registry::MetaParamIn::Path)
+                ),
+            }
+        });
         use_args.push(pname.clone());
 
         if !hidden {
@@ -399,14 +406,13 @@ fn generate_operation(
 
         parse_args.push(quote! {
             let mut param_opts = #crate_name::ExtractParamOptions {
-                name: #extract_param_name,
+                name: #extract_arg_name,
                 ignore_case: #ignore_case,
                 default_value: #default_value,
                 example_value: #example_value,
                 explode: #extract_explode,
                 style: #style,
             };
-
             let #pname = match <#arg_ty as #crate_name::ApiExtractor>::from_request(&request, &mut body, param_opts).await {
                 ::std::result::Result::Ok(value) => value,
                 ::std::result::Result::Err(err) if <#res_ty as #crate_name::ApiResponse>::BAD_REQUEST_HANDLER => {
@@ -500,6 +506,24 @@ fn generate_operation(
         ),
         None => quote!(),
     };
+    let bind_extract_arg_names = if extract_arg_names.is_empty() {
+        quote!()
+    } else {
+        let prefix = if prefix_path.is_some() {
+            quote!(#route_prefix)
+        } else {
+            quote!("")
+        };
+        let capture_count = path_param_names.len().max(extract_arg_names.len());
+        let names = (0..capture_count).map(|index| format!("param{index}"));
+        quote! {
+            let [#(#extract_arg_names),*] = #crate_name::__private::resolve_parameter_names(
+                [#(#parameter_bindings),*],
+                &[#(#names),*],
+                #prefix,
+            );
+        }
+    };
 
     for method in &methods {
         let http_method = method.to_http_method();
@@ -517,9 +541,11 @@ fn generate_operation(
         });
 
         ctx.add_routes.push(quote! {
+            #bind_route_prefix
             route_table.entry(#new_path)
                 .or_default()
                 .insert(#crate_name::__private::poem::http::Method::#http_method, {
+                    #bind_extract_arg_names
                     let api_obj = ::std::clone::Clone::clone(&api_obj);
                     let ep = #crate_name::__private::poem::endpoint::make(move |request| {
                         let api_obj = ::std::clone::Clone::clone(&api_obj);
