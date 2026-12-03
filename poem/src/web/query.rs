@@ -46,6 +46,52 @@ use crate::{FromRequest, Request, RequestBody, Result, error::ParseQueryError};
 /// resp.assert_text("foo:bar").await;
 /// # });
 /// ```
+///
+/// # Bracketed query keys
+///
+/// Bracketed keys such as `search[term]` are read literally. Use Serde field
+/// renames to read them into a flat struct, then build the nested value.
+/// This example builds a search when both keys are present and splits columns
+/// after percent-decoding, so `%2C` also separates columns.
+///
+/// Try `GET /?search%5Bterm%5D=foo&search%5Bcolumns%5D=bar%2Cbaz`.
+///
+/// ```
+/// use poem::{
+///     handler,
+///     web::{Json, Query},
+/// };
+/// use serde::Deserialize;
+/// use serde_json::{Value, json};
+///
+/// #[derive(Deserialize)]
+/// struct SearchQuery {
+///     #[serde(rename = "search[term]")]
+///     term: Option<String>,
+///     #[serde(rename = "search[columns]")]
+///     columns: Option<String>,
+/// }
+///
+/// #[handler]
+/// fn search(Query(query): Query<SearchQuery>) -> Json<Value> {
+///     let search = query.term.zip(query.columns).map(|(term, columns)| {
+///         let columns: Vec<_> = columns.split(',').collect();
+///         json!({ "term": term, "columns": columns })
+///     });
+///     Json(json!({ "search": search }))
+/// }
+///
+/// # tokio::runtime::Runtime::new().unwrap().block_on(async {
+/// # let client = poem::test::TestClient::new(search);
+/// # let url = "/?search%5Bterm%5D=foo&search%5Bcolumns%5D=bar%2Cbaz";
+/// # let response = client.get(url).send().await;
+/// # response.assert_status_is_ok();
+/// # let expected = json!({ "search": { "term": "foo", "columns": ["bar", "baz"] } });
+/// # response.assert_json(expected).await;
+/// # let partial = client.get("/?search%5Bterm%5D=foo").send().await;
+/// # partial.assert_json(json!({ "search": null })).await;
+/// # });
+/// ```
 #[derive(Debug, Clone, Eq, PartialEq, Default)]
 pub struct Query<T>(pub T);
 
