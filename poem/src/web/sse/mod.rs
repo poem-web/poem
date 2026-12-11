@@ -54,6 +54,22 @@ data: 5
     }
 
     #[tokio::test]
+    async fn sse_preserves_empty_data_lines() {
+        let sse = SSE::new(futures_util::stream::iter([
+            Event::message(""),
+            Event::message("first\n\nlast\n"),
+            Event::message("first\r\nsecond\rlast\r\n"),
+        ]));
+        let body = sse.into_response().into_body().into_string().await.unwrap();
+
+        assert_eq!(
+            body,
+            "data: \n\ndata: first\ndata: \ndata: last\ndata: \n\n\
+             data: first\ndata: second\ndata: last\ndata: \n\n"
+        );
+    }
+
+    #[tokio::test]
     async fn keep_alive() {
         let sse = SSE::new(futures_util::stream::pending()).keep_alive(Duration::from_secs(1));
         let resp = sse.into_response();

@@ -35,11 +35,14 @@ impl Display for Event {
                 if !event.is_empty() && event != "message" {
                     writeln!(f, "event: {}", event)?;
                 }
-                for line in data.lines() {
+                let mut remaining = data.as_str();
+                while let Some(end) = remaining.find(['\r', '\n']) {
+                    let (line, rest) = remaining.split_at(end);
                     writeln!(f, "data: {line}")?;
+                    remaining = rest.strip_prefix("\r\n").unwrap_or(&rest[1..]);
                 }
-                writeln!(f)?;
-                Ok(())
+                writeln!(f, "data: {remaining}")?;
+                writeln!(f)
             }
             Event::Retry { retry } => {
                 writeln!(f, "retry: {retry}")?;
