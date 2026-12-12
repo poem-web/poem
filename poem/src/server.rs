@@ -501,7 +501,8 @@ where
 
     tokio::select! {
         _ = &mut conn => {
-            // Connection completed successfully.
+            // Connection completed, nothing left to shut down.
+            return;
         },
         _ = connection_shutdown_token.cancelled() => {
             tracing::info!(remote_addr=%remote_addr, "closing connection due to inactivity");
@@ -514,4 +515,150 @@ where
     // Continue awaiting after graceful-shutdown is initiated to handle existed
     // requests.
     let _ = conn.await;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{sync::Arc, time::Duration};
+
+    use bytes::Bytes;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+        sync::Notify,
+    };
+
+    use super::*;
+    use crate::{
+        Body, EndpointExt, Route, handler,
+        listener::{Acceptor, Listener, TcpListener},
+        web::Data,
+    };
+
+    #[handler(internal)]
+    fn broken(notify: Data<&Arc<Notify>>) -> Body {
+        let notify = notify.0.clone();
+        Body::from_bytes_stream(futures_util::stream::unfold(0u8, move |n| {
+            let notify = notify.clone();
+            async move {
+                match n {
+                    0 => Some((Ok(Bytes::from("one")), 1)),
+                    1 => {
+                        notify.notified().await;
+                        Some((Err(std::io::Error::other("source failed")), 2))
+                    }
+                    _ => None,
+                }
+            }
+        }))
+    }
+
+    #[handler(internal)]
+    fn complete() -> Body {
+        Body::from_bytes_stream(futures_util::stream::unfold(0u8, |n| async move {
+            match n {
+                0 => Some((Ok::<Bytes, std::io::Error>(Bytes::from("one")), 1)),
+                _ => None,
+            }
+        }))
+    }
+
+    #[tokio::test]
+    async fn erroring_body_stream_does_not_look_complete() {
+        let notify = Arc::new(Notify::new());
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let server = tokio::spawn(
+            Server::new_with_acceptor(acceptor)
+                .run(Route::new().at("/", broken).data(notify.clone())),
+        );
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+            .await
+            .unwrap();
+
+        const FIRST_CHUNK: &[u8] = b"3\r\none\r\n";
+        let mut out = Vec::new();
+        let mut buf = [0u8; 256];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !out.windows(FIRST_CHUNK.len()).any(|w| w == FIRST_CHUNK) {
+                let n = stream.read(&mut buf).await.unwrap();
+                assert!(
+                    n > 0,
+                    "connection closed before first chunk: {:?}",
+                    String::from_utf8_lossy(&out)
+                );
+                out.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("timed out waiting for first chunk");
+
+        notify.notify_one();
+
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut out))
+            .await
+            .expect("connection should close after stream error")
+            .unwrap();
+
+        server.abort();
+
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected response: {text:?}"
+        );
+        assert!(
+            text.contains("3\r\none\r\n"),
+            "missing first chunk: {text:?}"
+        );
+        assert!(
+            !out.ends_with(b"0\r\n\r\n"),
+            "client cannot tell a truncated body from a complete one: {text:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_body_stream_still_ends_normally() {
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        let server =
+            tokio::spawn(Server::new_with_acceptor(acceptor).run(Route::new().at("/", complete)));
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut out))
+            .await
+            .expect("connection should close")
+            .unwrap();
+
+        server.abort();
+
+        let text = String::from_utf8_lossy(&out);
+        assert!(
+            text.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected response: {text:?}"
+        );
+        assert!(
+            text.contains("3\r\none\r\n"),
+            "missing first chunk: {text:?}"
+        );
+        assert!(
+            out.ends_with(b"0\r\n\r\n"),
+            "a complete body must end with the last chunk: {text:?}"
+        );
+    }
 }
