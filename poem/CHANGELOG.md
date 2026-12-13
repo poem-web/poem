@@ -19,6 +19,7 @@ This release also covers `poem-derive` 4.0.0. See the [major-release migration g
 - Add `Server::http2_builder_customize` for HTTP/2 options not exposed by individual setters. The customizer runs after the existing setters. [#1093](https://github.com/poem-web/poem/pull/1093)
 - Add `Locale::accept_languages()` to inspect the request's preferred languages. [#1109](https://github.com/poem-web/poem/pull/1109)
 - Add `RustlsConfig::versions()` for per-listener TLS protocol selection, including TLS 1.3-only listeners. Invalid reloads keep the last valid configuration. [#1199](https://github.com/poem-web/poem/pull/1199)
+- Add HTTP `QUERY` support to method routing, the test client, and the default CORS allowlist.
 
 ## Fixed
 

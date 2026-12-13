@@ -292,6 +292,7 @@ impl<E: Endpoint> CorsEndpoint<E> {
                     Method::OPTIONS,
                     Method::CONNECT,
                     Method::PATCH,
+                    Method::QUERY,
                     Method::TRACE,
                 ]
                 .iter()
@@ -488,7 +489,8 @@ mod tests {
         resp.assert_header_csv(
             header::ACCESS_CONTROL_ALLOW_METHODS,
             [
-                "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "CONNECT", "PATCH", "TRACE",
+                "GET", "POST", "PUT", "DELETE", "HEAD", "OPTIONS", "CONNECT", "PATCH", "QUERY",
+                "TRACE",
             ],
         );
         resp.assert_header(header::ACCESS_CONTROL_ALLOW_HEADERS, "X-Token");

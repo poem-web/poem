@@ -304,7 +304,7 @@ pub use request::{OnUpgrade, Request, RequestBuilder, RequestParts, Upgraded};
 pub use response::{Response, ResponseBuilder, ResponseParts};
 pub use route::{
     PathPattern, Route, RouteDomain, RouteMethod, RouteScheme, connect, delete, get, head, options,
-    patch, post, put, trace,
+    patch, post, put, query, trace,
 };
 #[cfg(feature = "server")]
 pub use server::Server;
