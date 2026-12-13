@@ -145,6 +145,8 @@ impl<E: Endpoint> TestClient<E> {
         (connect, CONNECT),
         /// Create a [`TestRequestBuilder`] with `PATCH` method.
         (patch, PATCH),
+        /// Create a [`TestRequestBuilder`] with `QUERY` method.
+        (query, QUERY),
         /// Create a [`TestRequestBuilder`] with `TRACE` method.
         (trace, TRACE)
     );

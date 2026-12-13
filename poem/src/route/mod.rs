@@ -12,7 +12,7 @@ pub use router::{PathPattern, Route};
 pub use router_domain::RouteDomain;
 #[allow(unreachable_pub)]
 pub use router_method::{
-    RouteMethod, connect, delete, get, head, options, patch, post, put, trace,
+    RouteMethod, connect, delete, get, head, options, patch, post, put, query, trace,
 };
 #[allow(unreachable_pub)]
 pub use router_scheme::RouteScheme;

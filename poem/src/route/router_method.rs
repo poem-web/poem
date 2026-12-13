@@ -155,6 +155,16 @@ impl RouteMethod {
         self.method(Method::PATCH, ep)
     }
 
+    /// Sets the endpoint for `QUERY`.
+    #[must_use]
+    pub fn query<E>(self, ep: E) -> Self
+    where
+        E: IntoEndpoint,
+        E::Endpoint: 'static,
+    {
+        self.method(Method::QUERY, ep)
+    }
+
     /// Sets the endpoint for `TRACE`.
     #[must_use]
     pub fn trace<E>(self, ep: E) -> Self
@@ -268,6 +278,15 @@ where
     RouteMethod::new().patch(ep)
 }
 
+/// A helper function, similar to `RouteMethod::new().query(ep)`.
+pub fn query<E>(ep: E) -> RouteMethod
+where
+    E: IntoEndpoint,
+    E::Endpoint: 'static,
+{
+    RouteMethod::new().query(ep)
+}
+
 /// A helper function, similar to `RouteMethod::new().trace(ep)`.
 pub fn trace<E>(ep: E) -> RouteMethod
 where
@@ -304,6 +323,7 @@ mod tests {
             Method::OPTIONS,
             Method::CONNECT,
             Method::PATCH,
+            Method::QUERY,
             Method::TRACE,
         ] {
             let route = RouteMethod::new().method(method.clone(), index).post(index);
@@ -335,6 +355,7 @@ mod tests {
             (options, OPTIONS),
             (connect, CONNECT),
             (patch, PATCH),
+            (query, QUERY),
             (trace, TRACE)
         );
     }
