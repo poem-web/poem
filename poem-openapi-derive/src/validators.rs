@@ -104,7 +104,11 @@ impl Validators {
                 );
             }
             let value = &**value;
-            elem_validators.push(quote!(#crate_name::validation::Pattern::new(#value)));
+            elem_validators.push(quote!({
+                static VALIDATOR: ::std::sync::LazyLock<#crate_name::validation::Pattern> =
+                    ::std::sync::LazyLock::new(|| #crate_name::validation::Pattern::new(#value));
+                &*VALIDATOR
+            }));
         }
 
         //////////////////////////////////////////////////////////////////////////////
