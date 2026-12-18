@@ -34,7 +34,7 @@ rand.workspace = true
 tokio-stream.workspace = true
 async-stream.workspace = true
 tracing.workspace = true
-itertools = "0.15.0"
+itertools = "0.16.0"
 mime.workspace = true
 base64.workspace = true
 

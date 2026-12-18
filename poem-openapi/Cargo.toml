@@ -56,7 +56,7 @@ thiserror.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 indexmap.workspace = true
-itertools = "0.15.0"
+itertools = "0.16.0"
 
 # Non-feature optional dependencies
 email_address = { version = "0.2.9", optional = true }
