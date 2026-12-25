@@ -29,7 +29,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Install Rust coverage tools
-        uses: actions-rust-lang/setup-rust-toolchain@ecabd13d1c56bd1345c230e542e9144811ad706f # v2.0.0
+        uses: actions-rust-lang/setup-rust-toolchain@3f76200202540b8520e0c156f4476e06c333d410 # v2.0.2
         with:
           cache: false
           build-warnings: ""
