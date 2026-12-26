@@ -237,7 +237,7 @@ impl<T> Node<T> {
                         re: None,
                         param_children: ::std::mem::take(&mut child.param_children),
                         catch_all_child: child.catch_all_child.take(),
-                        regex_children: vec![],
+                        regex_children: ::std::mem::take(&mut child.regex_children),
                         data: child.data.take(),
                     };
 
@@ -1043,6 +1043,19 @@ mod tests {
                 }
             }
         );
+    }
+
+    #[test]
+    fn test_split_node_with_regex_child() {
+        for other in ["/user", "/users", "/upload"] {
+            let mut tree = RadixTree::default();
+            tree.add("/users/:id<\\d+>", 1).unwrap();
+            tree.add(other, 2).unwrap();
+
+            assert_eq!(tree.matches("/users/12").map(|m| m.data.data), Some(1));
+            assert_eq!(tree.matches(other).map(|m| m.data.data), Some(2));
+            assert!(tree.matches(&format!("{other}12")).is_none());
+        }
     }
 
     #[test]
