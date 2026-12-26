@@ -3,13 +3,16 @@ use std::{io::Error as IoError, sync::Arc};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
 use http_body_util::BodyExt;
-use hyper_util::{client::legacy::Client, rt::TokioExecutor};
+use hyper_util::{
+    client::legacy::{Client, Error as ClientError},
+    rt::TokioExecutor,
+};
 use poem::{
     Endpoint, EndpointExt, IntoEndpoint, Middleware, Request as HttpRequest,
     Response as HttpResponse,
     endpoint::{DynEndpoint, ToDynEndpoint},
     http::{
-        Extensions, HeaderValue, Method, StatusCode, Uri, Version,
+        Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version,
         header::{self, InvalidHeaderValue},
         uri::InvalidUri,
     },
@@ -18,13 +21,14 @@ use rustls::ClientConfig as TlsClientConfig;
 
 use crate::{
     Code, CompressionEncoding, Metadata, MethodType, Request, Response, Status, Streaming,
-    codec::Codec,
+    codec::{Codec, check_grpc_content_type},
     compression::get_incoming_encodings,
     connector::HttpsConnector,
     encoding::{
         RequestError, create_decode_response_body, create_encode_request_body,
         create_encode_unary_request_body, decode_single_response_message, discard_body,
     },
+    transport_error::client_error,
 };
 
 pub(crate) type BoxBody = http_body_util::combinators::BoxBody<Bytes, IoError>;
@@ -183,7 +187,7 @@ impl ClientConfigBuilder {
     /// toward [`http2_max_local_error_reset_streams`](Self::http2_max_local_error_reset_streams).
     /// Raise it when many calls on one client are cancelled at once.
     ///
-    /// Default is the `h2` crate's, currently `50`.
+    /// Default is the `h2` crate's, currently `8192`.
     pub fn http2_max_concurrent_reset_streams(mut self, max: usize) -> Self {
         if let Ok(config) = &mut self.config {
             config.max_concurrent_reset_streams = Some(max);
@@ -291,7 +295,7 @@ impl GrpcClient {
 
         let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-        let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+        let incoming_encoding = check_response(&codec, &mut resp, &self.accept_compressed).await?;
         let body = resp.take_body();
         let message = decode_single_response_message(
             codec.decoder(),
@@ -337,7 +341,8 @@ impl GrpcClient {
         let res = async {
             let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-            let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+            let incoming_encoding =
+                check_response(&codec, &mut resp, &self.accept_compressed).await?;
             let body = resp.take_body();
             let message = decode_single_response_message(
                 codec.decoder(),
@@ -384,7 +389,7 @@ impl GrpcClient {
 
         let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-        let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+        let incoming_encoding = check_response(&codec, &mut resp, &self.accept_compressed).await?;
         let body = resp.take_body();
         let stream =
             create_decode_response_body(codec.decoder(), resp.headers(), body, incoming_encoding)?;
@@ -426,7 +431,8 @@ impl GrpcClient {
         let res = async {
             let mut resp = self.ep.call(http_request).await.map_err(call_error)?;
 
-            let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
+            let incoming_encoding =
+                check_response(&codec, &mut resp, &self.accept_compressed).await?;
             let body = resp.take_body();
             let stream = create_decode_response_body(
                 codec.decoder(),
@@ -460,46 +466,71 @@ impl GrpcClient {
 /// Rejects a response that is not a gRPC response the client can decode, and
 /// returns its message encoding otherwise. A rejected body is discarded first,
 /// since dropping it unread resets the stream.
-async fn check_response(
-    resp: &mut HttpResponse,
+fn check_response<'a, T: Codec>(
+    codec: &T,
+    resp: &'a mut HttpResponse,
     accept_compressed: &[CompressionEncoding],
-) -> Result<Option<CompressionEncoding>, Status> {
-    let res = if resp.status() != StatusCode::OK {
-        // The HTTP status only stands for the call's status without a
-        // `grpc-status`.
-        match Status::from_headers(resp.headers()) {
-            Ok(Some(status)) if !status.is_ok() => Err(status),
-            Err(status) => Err(status),
-            _ => Err(
-                Status::new(code_from_http_status(resp.status())).with_message(format!(
-                    "invalid http status code: {}",
-                    resp.status().as_u16()
-                )),
-            ),
+) -> impl Future<Output = Result<Option<CompressionEncoding>, Status>> + use<'a, T> {
+    // Not in the future, which would need `T: Sync`.
+    let res = check_response_headers(codec, resp.status(), resp.headers())
+        .and_then(|()| get_incoming_encodings(resp.headers(), accept_compressed));
+    async move {
+        if res.is_err() {
+            discard_body(resp.take_body()).await;
         }
-    } else {
-        get_incoming_encodings(resp.headers(), accept_compressed)
-    };
-    if res.is_err() {
-        discard_body(resp.take_body()).await;
+        res
     }
-    res
 }
 
-/// The status of a call whose endpoint failed: `Unavailable` if it couldn't
-/// reach the server, since the call can be retried, and `Internal` otherwise.
-fn call_error(err: poem::Error) -> Status {
-    let code = if err.status() == StatusCode::SERVICE_UNAVAILABLE {
-        Code::Unavailable
+/// Rejects a response that is not a gRPC one: its HTTP status is not 200, or
+/// its content type is another one, as that of a proxy's login page.
+fn check_response_headers<T: Codec>(
+    codec: &T,
+    status: StatusCode,
+    headers: &HeaderMap,
+) -> Result<(), Status> {
+    let message = if status != StatusCode::OK {
+        format!("invalid http status code: {}", status.as_u16())
     } else {
-        Code::Internal
+        match check_grpc_content_type(codec, headers) {
+            Ok(()) => return Ok(()),
+            Err(message) => message,
+        }
+    };
+    // The HTTP status only stands for the call's status without a
+    // `grpc-status`.
+    match Status::from_headers(headers)? {
+        Some(status) if !status.is_ok() => Err(status),
+        _ => Err(Status::new(code_from_http_status(status)).with_message(message)),
+    }
+}
+
+/// The status of a call whose endpoint failed: the one the gRPC spec gives an
+/// HTTP/2 error, `Unavailable` if the server couldn't be reached otherwise,
+/// since the call can be retried.
+///
+/// The errors of an in-process server or a middleware get the code their
+/// response would, except the 500 that any error has by default: `Internal`.
+fn call_error(err: poem::Error) -> Status {
+    if let Some(status) = err
+        .downcast_ref::<ClientError>()
+        .and_then(|err| client_error(err))
+    {
+        return status;
+    }
+    let code = match err.status() {
+        StatusCode::INTERNAL_SERVER_ERROR => Code::Internal,
+        status => code_from_http_status(status),
     };
     Status::new(code).with_message(err)
 }
 
-/// The code of a response with a non-200 HTTP status and no `grpc-status`, as
+/// The code of a response with this HTTP status and no `grpc-status`, as
 /// specified in
 /// <https://github.com/grpc/grpc/blob/master/doc/http-grpc-status-mapping.md>.
+///
+/// A 200 response that isn't a gRPC one is `Unknown` like the statuses the
+/// spec doesn't list, as in grpc-go.
 fn code_from_http_status(status: StatusCode) -> Code {
     match status {
         StatusCode::BAD_REQUEST => Code::Internal,
@@ -644,7 +675,10 @@ fn create_client_endpoint(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::{
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
 
     use bytes::{BufMut, BytesMut};
     use futures_util::StreamExt;
@@ -652,7 +686,6 @@ mod tests {
     use hyper::body::{Body as _, Frame};
     use poem::{
         Body, Server,
-        http::HeaderMap,
         listener::{Acceptor, Listener, TcpListener},
     };
     use prost::Message;
@@ -990,6 +1023,155 @@ mod tests {
         }
     }
 
+    /// A body whose stream stays open after `data`.
+    fn stalled_body(data: Vec<Bytes>) -> Body {
+        let frames = futures_util::stream::iter(data)
+            .map(|data| Ok::<_, IoError>(Frame::data(data)))
+            .chain(futures_util::stream::pending());
+        BodyExt::boxed(StreamBody::new(frames)).into()
+    }
+
+    /// A client whose server responds `200 OK` with `content_type` and `body`.
+    fn content_type_mock(
+        content_type: Option<&'static str>,
+        body: impl Fn() -> Body + Send + Sync + 'static,
+    ) -> GrpcClient {
+        let body = Arc::new(body);
+        GrpcClient::from_endpoint(poem::endpoint::make(move |_req| {
+            let body = body();
+            async move {
+                let resp = HttpResponse::builder();
+                match content_type {
+                    Some(content_type) => resp.content_type(content_type),
+                    None => resp,
+                }
+                .body(body)
+            }
+        }))
+    }
+
+    /// A 200 response that isn't gRPC, such as a proxy's login page, is not
+    /// read as one.
+    #[tokio::test]
+    async fn not_a_grpc_response() {
+        for (content_type, message) in [
+            (Some("text/html"), "invalid content-type: text/html"),
+            (
+                Some("application/json"),
+                "invalid content-type: application/json",
+            ),
+            (
+                Some("application/grpcfoo"),
+                "invalid content-type: application/grpcfoo",
+            ),
+            (
+                Some("application/grpc-web"),
+                "invalid content-type: application/grpc-web",
+            ),
+            (None, "missing content-type"),
+        ] {
+            for body in ["<html>", "\0\0\0\0\0"] {
+                let cli = content_type_mock(content_type, move || Body::from_string(body.into()));
+                for res in single_response_results(&cli).await {
+                    assert_status(res, Code::Unknown, message);
+                }
+            }
+        }
+
+        // A status is still the call's.
+        let cli = GrpcClient::from_endpoint(poem::endpoint::make_sync(|_| {
+            HttpResponse::builder()
+                .content_type("text/plain")
+                .header("grpc-status", "7")
+                .header("grpc-message", "denied")
+                .finish()
+        }));
+        for res in single_response_results(&cli).await {
+            assert_status(res, Code::PermissionDenied, "denied");
+        }
+    }
+
+    #[tokio::test]
+    async fn grpc_content_types() {
+        for content_type in [
+            "application/grpc",
+            "application/grpc+proto",
+            "application/grpc+foo",
+            "application/grpc;charset=utf-8",
+            "application/grpc ; charset=utf-8",
+            "Application/gRPC",
+        ] {
+            let cli = content_type_mock(Some(content_type), || {
+                grpc_response(vec![data_frame(7)], "0", Default::default())
+            });
+            for res in single_response_results(&cli).await {
+                assert_eq!(res.unwrap(), 7, "{content_type}");
+            }
+        }
+    }
+
+    /// Older servers send the messages of `JsonCodec` as `application/json`.
+    #[cfg(feature = "json-codec")]
+    #[tokio::test]
+    async fn content_type_of_the_codec() {
+        let cli = content_type_mock(Some("application/json"), || {
+            let data = Bytes::from_static(b"\0\0\0\0\x017");
+            grpc_response(vec![data], "0", Default::default())
+        });
+        let resp = cli
+            .unary(
+                "/test.Test/Unary",
+                crate::codec::JsonCodec::<i32, i32>::default(),
+                Request::new(1),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.into_inner(), 7);
+    }
+
+    /// A call that has failed doesn't wait forever for a server that never
+    /// ends its response.
+    #[tokio::test]
+    async fn stalled_response_after_error() {
+        let cases = [
+            (
+                mock(StatusCode::SERVICE_UNAVAILABLE, &[], || {
+                    stalled_body(vec![])
+                }),
+                Code::Unavailable,
+            ),
+            (
+                mock(StatusCode::OK, &[("grpc-encoding", "snappy")], || {
+                    stalled_body(vec![data_frame(7)])
+                }),
+                Code::Unimplemented,
+            ),
+            (
+                content_type_mock(Some("text/html"), || {
+                    stalled_body(vec![Bytes::from_static(b"<html>")])
+                }),
+                Code::Unknown,
+            ),
+            // A message that can't be decoded
+            (
+                mock(StatusCode::OK, &[], || {
+                    stalled_body(vec![Bytes::from_static(&[0, 0, 0, 0, 2, 0xff, 0xff])])
+                }),
+                Code::Internal,
+            ),
+        ];
+        futures_util::future::join_all(cases.map(|(cli, code)| async move {
+            let results =
+                tokio::time::timeout(Duration::from_secs(10), single_response_results(&cli))
+                    .await
+                    .unwrap_or_else(|_| panic!("the call failing with {code:?} hangs"));
+            for res in results {
+                assert_eq!(res.unwrap_err().code(), code);
+            }
+        }))
+        .await;
+    }
+
     /// A call to a server that can't be reached fails with `Unavailable`.
     #[tokio::test]
     async fn unreachable_server() {
@@ -1259,5 +1441,41 @@ mod tests {
             resp.metadata().get("x-headers"),
             Some(format!("poem-test/1.0 http://origin.example:8080 {content_length}").as_str())
         );
+    }
+
+    /// An error of the endpoint has the code its response would have.
+    #[tokio::test]
+    async fn endpoint_error() {
+        for (status, code) in [
+            (400, Code::Internal),
+            (401, Code::Unauthenticated),
+            (403, Code::PermissionDenied),
+            (404, Code::Unimplemented),
+            (413, Code::Unknown),
+            (500, Code::Internal),
+            (503, Code::Unavailable),
+        ] {
+            let status = StatusCode::from_u16(status).unwrap();
+            let cli = GrpcClient::from_endpoint(poem::endpoint::make(move |_| async move {
+                Err::<(), _>(poem::Error::from_string("failed", status))
+            }));
+            let err = cli
+                .unary(
+                    "/test.Test/Unary",
+                    ProstCodec::<TestMsg, TestMsg>::default(),
+                    Request::new(TestMsg { value: 1 }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.code(), code, "{status}");
+            assert_eq!(err.message(), Some("failed"));
+        }
+
+        // The service isn't on the router.
+        let cli = GrpcClient::from_endpoint(crate::RouteGrpc::new());
+        let codec = ProstCodec::<TestMsg, TestMsg>::default();
+        let request = Request::new(TestMsg { value: 1 });
+        let err = cli.unary("/no.Such/Unary", codec, request).await;
+        assert_eq!(err.unwrap_err().code(), Code::Unimplemented);
     }
 }
