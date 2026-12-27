@@ -28,6 +28,7 @@ This release also covers `poem-derive` 4.0.0. See the [major-release migration g
 - Route a request for an exact path such as `/` or `/a/` to its own endpoint instead of a catch-all at the same level (`/*path`, `/a/*path`). [#1098](https://github.com/poem-web/poem/issues/1098), [#1226](https://github.com/poem-web/poem/pull/1226)
 - Serve the rest of a static file for a `Range` that ends past the end of the file instead of answering `416 Range Not Satisfiable`, and answer 416 instead of a `206 Partial Content` with an invalid `Content-Range` for a range that starts at the end of the file (`bytes=<length>-`, `bytes=-0`). [#1234](https://github.com/poem-web/poem/pull/1234)
 - Answer `HEAD` requests in `StaticFilesEndpoint` with the headers of the `GET` response instead of `405 Method Not Allowed`. [#1235](https://github.com/poem-web/poem/pull/1235)
+- Don't panic when serving with `acme` in a build that enables both the `ring` and `aws-lc-rs` features of rustls and has no process-wide `CryptoProvider`: use aws-lc-rs, as `RustlsConfig` does. [#1270](https://github.com/poem-web/poem/pull/1270)
 
 ## Changed
 

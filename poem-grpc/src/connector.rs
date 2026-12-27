@@ -12,7 +12,10 @@ use hyper_util::{
     client::legacy::connect::{Connected, Connection},
     rt::TokioIo,
 };
-use rustls::{ClientConfig, RootCertStore};
+use rustls::{
+    ClientConfig, RootCertStore,
+    crypto::{CryptoProvider, aws_lc_rs},
+};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tower_service::Service;
@@ -106,12 +109,27 @@ impl Service<Uri> for HttpsConnector {
     }
 }
 
-fn default_tls_config() -> ClientConfig {
+/// The process-wide default provider, set to aws-lc-rs if there is none.
+fn default_crypto_provider() -> Arc<CryptoProvider> {
+    if CryptoProvider::get_default().is_none() {
+        // An error means that another thread has just set one.
+        let _ = aws_lc_rs::default_provider().install_default();
+    }
+    CryptoProvider::get_default()
+        .expect("BUG: no default provider")
+        .clone()
+}
+
+fn default_tls_config() -> Result<ClientConfig, IoError> {
     let mut root_cert_store = RootCertStore::empty();
     root_cert_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    ClientConfig::builder()
-        .with_root_certificates(root_cert_store)
-        .with_no_client_auth()
+    Ok(
+        ClientConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .map_err(IoError::other)?
+            .with_root_certificates(root_cert_store)
+            .with_no_client_auth(),
+    )
 }
 
 async fn do_connect(
@@ -134,7 +152,10 @@ async fn do_connect(
         let stream = TcpStream::connect(format!("{host}:{port}")).await?;
         Ok(MaybeHttpsStream::TcpStream(TokioIo::new(stream)))
     } else if scheme == Scheme::HTTPS {
-        let mut tls_config = tls_config.unwrap_or_else(default_tls_config);
+        let mut tls_config = match tls_config {
+            Some(tls_config) => tls_config,
+            None => default_tls_config()?,
+        };
         tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
         let connector = TlsConnector::from(Arc::new(tls_config));
         let stream = TcpStream::connect(format!("{host}:{port}")).await?;

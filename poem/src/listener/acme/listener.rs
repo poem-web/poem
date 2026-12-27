@@ -11,7 +11,7 @@ use rcgen::{
 use tokio_rustls::{
     TlsAcceptor,
     rustls::{
-        ServerConfig,
+        DEFAULT_VERSIONS,
         crypto::aws_lc_rs::sign::any_ecdsa_type,
         pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, pem::PemObject},
         sign::CertifiedKey,
@@ -29,6 +29,7 @@ use crate::{
             jose,
             resolver::{ACME_TLS_ALPN_NAME, ResolveServerCert},
         },
+        rustls::make_server_config_builder,
     },
     web::{LocalAddr, RemoteAddr},
 };
@@ -38,7 +39,7 @@ pub(crate) async fn auto_cert_acceptor<T: Listener>(
     cert_resolver: Arc<ResolveServerCert>,
     challenge_type: ChallengeType,
 ) -> IoResult<AutoCertAcceptor<T::Acceptor>> {
-    let mut server_config = ServerConfig::builder()
+    let mut server_config = make_server_config_builder(DEFAULT_VERSIONS)?
         .with_no_client_auth()
         .with_cert_resolver(cert_resolver);
     server_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
