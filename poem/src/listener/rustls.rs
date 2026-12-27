@@ -259,18 +259,22 @@ impl RustlsConfig {
         let builder = match &self.client_auth {
             TlsClientAuth::Off => builder.with_no_client_auth(),
             TlsClientAuth::Optional(trust_anchor) => {
-                let verifier =
-                    WebPkiClientVerifier::builder(read_trust_anchor(trust_anchor)?.into())
-                        .allow_unauthenticated()
-                        .build()
-                        .map_err(IoError::other)?;
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    read_trust_anchor(trust_anchor)?.into(),
+                    default_crypto_provider(),
+                )
+                .allow_unauthenticated()
+                .build()
+                .map_err(IoError::other)?;
                 builder.with_client_cert_verifier(verifier)
             }
             TlsClientAuth::Required(trust_anchor) => {
-                let verifier =
-                    WebPkiClientVerifier::builder(read_trust_anchor(trust_anchor)?.into())
-                        .build()
-                        .map_err(IoError::other)?;
+                let verifier = WebPkiClientVerifier::builder_with_provider(
+                    read_trust_anchor(trust_anchor)?.into(),
+                    default_crypto_provider(),
+                )
+                .build()
+                .map_err(IoError::other)?;
                 builder.with_client_cert_verifier(verifier)
             }
         };
@@ -287,18 +291,20 @@ impl RustlsConfig {
 
 // A port of CryptoProvider::get_default_or_install_from_crate_features while
 // always use aws_lc_rs as the default provider.
-fn make_server_config_builder(
-    versions: &[&'static SupportedProtocolVersion],
-) -> IoResult<ConfigBuilder<ServerConfig, WantsVerifier>> {
+fn default_crypto_provider() -> Arc<CryptoProvider> {
     if CryptoProvider::get_default().is_none() {
         let provider = aws_lc_rs::default_provider();
         let _ = provider.install_default();
     }
 
     // SAFETY: `CryptoProvider::get_default()` must be non-null at this point
-    let provider = CryptoProvider::get_default().unwrap();
+    CryptoProvider::get_default().unwrap().clone()
+}
 
-    ServerConfig::builder_with_provider(provider.clone())
+pub(super) fn make_server_config_builder(
+    versions: &[&'static SupportedProtocolVersion],
+) -> IoResult<ConfigBuilder<ServerConfig, WantsVerifier>> {
+    ServerConfig::builder_with_provider(default_crypto_provider())
         .with_protocol_versions(versions)
         .map_err(|err| IoError::new(std::io::ErrorKind::InvalidInput, err))
 }
@@ -479,7 +485,9 @@ mod tests {
         let local_addr = acceptor.local_addr().pop().unwrap();
 
         tokio::spawn(async move {
-            let config = ClientConfig::builder()
+            let config = ClientConfig::builder_with_provider(default_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .with_root_certificates(
                     read_trust_anchor(include_bytes!("certs/chain1.pem")).unwrap(),
                 )
@@ -630,5 +638,16 @@ mod tests {
         })
         .await
         .expect("TLS reload test timed out");
+    }
+
+    #[tokio::test]
+    async fn client_auth_without_certificate() {
+        use tokio_rustls::rustls::version::TLS13;
+
+        let trust_anchor = include_bytes!("certs/chain1.pem");
+        let optional = RustlsConfig::new().client_auth_optional(trust_anchor);
+        assert!(negotiate_version(optional, &TLS13).await.0.is_ok());
+        let required = RustlsConfig::new().client_auth_required(trust_anchor);
+        assert!(negotiate_version(required, &TLS13).await.0.is_err());
     }
 }
