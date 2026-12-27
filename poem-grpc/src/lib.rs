@@ -37,6 +37,7 @@ mod status;
 mod streaming;
 #[cfg(test)]
 mod test_harness;
+mod trailers;
 
 pub use client::{ClientBuilderError, ClientConfig, ClientConfigBuilder};
 pub use compression::CompressionEncoding;
@@ -50,3 +51,4 @@ pub use route::RouteGrpc;
 pub use service::Service;
 pub use status::{Code, Status};
 pub use streaming::Streaming;
+pub use trailers::Trailers;
