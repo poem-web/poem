@@ -1,23 +1,59 @@
 use std::fmt::Display;
 
 use http::{HeaderMap, header::HeaderValue};
-use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, percent_encode};
+use percent_encoding::{AsciiSet, CONTROLS, percent_decode, percent_encode};
 
 use crate::Metadata;
 
 const GRPC_STATUS_HEADER_CODE: &str = "grpc-status";
 const GRPC_STATUS_MESSAGE_HEADER: &str = "grpc-message";
 
+/// The metadata key of the details, without its `-bin` suffix.
+const DETAILS_KEY: &str = "grpc-status-details";
+
+/// The bytes of `grpc-message` to percent-encode, as in tonic. It includes
+/// `%`, which the spec requires so a `%` in the message isn't decoded as an
+/// escape.
 const ENCODING_SET: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'"')
     .add(b'#')
+    .add(b'%')
     .add(b'<')
     .add(b'>')
     .add(b'`')
     .add(b'?')
     .add(b'{')
     .add(b'}');
+
+/// The headers that belong to gRPC or HTTP rather than to the metadata of a
+/// status.
+///
+/// It includes the connection-specific ones, since h2 refuses to send trailers
+/// with them, and those servers and proxies commonly add, since a status sent
+/// without messages shares the headers of the HTTP response, and a handler may
+/// forward it. `grpc-status-details-bin` isn't reserved, since it is only set
+/// through the metadata.
+const RESERVED_HEADERS: [&str; 18] = [
+    "grpc-status",
+    "grpc-message",
+    "grpc-message-type",
+    "grpc-encoding",
+    "grpc-accept-encoding",
+    "grpc-timeout",
+    "content-type",
+    "content-length",
+    "te",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "transfer-encoding",
+    "upgrade",
+    "date",
+    "server",
+    "via",
+    "set-cookie",
+];
 
 /// GRPC status code
 ///
@@ -298,6 +334,18 @@ impl Status {
     }
 
     /// Attach a meta data to this status.
+    ///
+    /// It replaces the current one, including the
+    /// [`details`](Self::with_details).
+    ///
+    /// A server sends it to the client along with the status. Headers that
+    /// gRPC or HTTP use themselves, such as `grpc-status`, `content-type` or
+    /// `set-cookie`, are left out.
+    ///
+    /// Clients limit the size of the headers they accept, this crate's to
+    /// 16 KiB by default (see
+    /// [`ClientConfigBuilder::http2_max_header_list_size`](crate::ClientConfigBuilder::http2_max_header_list_size)),
+    /// and fail the call with another status above it.
     #[inline]
     pub fn with_metadata(self, metadata: Metadata) -> Self {
         Self {
@@ -306,7 +354,36 @@ impl Status {
         }
     }
 
+    /// Attach details to this status, sent as `grpc-status-details-bin`.
+    ///
+    /// By convention they are an encoded [`google.rpc.Status`] message with
+    /// the same code and message as this status, which other gRPC libraries
+    /// need to read them. They are sent as they are, without checking that.
+    ///
+    /// They are part of the [`metadata`](Self::metadata), so set them after
+    /// [`with_metadata`](Self::with_metadata), whose size limit applies to
+    /// both.
+    ///
+    /// [`google.rpc.Status`]: https://github.com/googleapis/googleapis/blob/master/google/rpc/status.proto
+    pub fn with_details(mut self, details: impl AsRef<[u8]>) -> Self {
+        self.metadata.insert_bin(DETAILS_KEY, details);
+        self
+    }
+
+    /// Returns the details of this status, usually an encoded
+    /// [`google.rpc.Status`] message.
+    ///
+    /// Returns `None` if there are none, or if they are not valid base64.
+    ///
+    /// [`google.rpc.Status`]: https://github.com/googleapis/googleapis/blob/master/google/rpc/status.proto
+    pub fn details(&self) -> Option<Vec<u8>> {
+        self.metadata.get_bin(DETAILS_KEY)
+    }
+
     /// Returns a reference to the metadata.
+    ///
+    /// For a status received by a client, these are the headers sent with it,
+    /// without those that gRPC or HTTP use themselves.
     #[inline]
     pub fn metadata(&self) -> &Metadata {
         &self.metadata
@@ -319,7 +396,7 @@ impl Status {
     }
 
     pub(crate) fn to_headers(&self) -> HeaderMap {
-        let mut headers = HeaderMap::new();
+        let mut headers = without_reserved_headers(&self.metadata.headers);
 
         headers.insert(GRPC_STATUS_HEADER_CODE, self.code.header_value());
 
@@ -341,19 +418,131 @@ impl Status {
                 .to_str()
                 .ok()
                 .and_then(|value| value.parse::<u16>().ok())
-                .ok_or_else(|| Status::new(Code::Internal).with_message("invalid grpc-status"))?
+                .ok_or_else(|| Status::new(Code::Unknown).with_message("invalid grpc-status"))?
                 .into();
-            let mut status = Status::new(code);
-            if let Some(message) = headers
-                .get(GRPC_STATUS_MESSAGE_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| percent_decode_str(value).decode_utf8().ok())
-            {
-                status = status.with_message(message);
+            let mut status = Status::new(code).with_metadata(Metadata {
+                headers: without_reserved_headers(headers),
+            });
+            // An invalid value is decoded as far as possible rather than
+            // dropped, as the spec requires: raw bytes and invalid escapes are
+            // kept, and invalid UTF-8 is replaced with U+FFFD.
+            if let Some(value) = headers.get(GRPC_STATUS_MESSAGE_HEADER) {
+                status = status.with_message(percent_decode(value.as_bytes()).decode_utf8_lossy());
             }
             Ok(Some(status))
         } else {
             Ok(None)
         }
+    }
+}
+
+fn without_reserved_headers(headers: &HeaderMap) -> HeaderMap {
+    headers
+        .iter()
+        .filter(|(name, _)| !RESERVED_HEADERS.contains(&name.as_str()))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn message_of(value: &[u8]) -> Option<String> {
+        let mut headers = HeaderMap::new();
+        headers.insert(GRPC_STATUS_HEADER_CODE, HeaderValue::from_static("2"));
+        headers.insert(
+            GRPC_STATUS_MESSAGE_HEADER,
+            HeaderValue::from_bytes(value).unwrap(),
+        );
+        let status = Status::from_headers(&headers).unwrap().unwrap();
+        status.message().map(ToString::to_string)
+    }
+
+    #[test]
+    fn message_round_trip() {
+        for message in [
+            "用户不存在",
+            "disk 100% full",
+            "progress 10%AB",
+            "code %41",
+            "a \"quoted\" #tag <b> `x` ? {y}",
+            "line\nbreak",
+        ] {
+            let headers = Status::new(Code::Unknown)
+                .with_message(message)
+                .to_headers();
+            let value = headers.get(GRPC_STATUS_MESSAGE_HEADER).unwrap();
+            assert_eq!(message_of(value.as_bytes()).as_deref(), Some(message));
+        }
+    }
+
+    #[test]
+    fn metadata_round_trip() {
+        let mut metadata = Metadata::new();
+        metadata.append("x-reason", "a");
+        metadata.append("x-reason", "b");
+        metadata.append_bin("x-raw", [0, 255]);
+        let status = Status::new(Code::NotFound)
+            .with_message("gone")
+            .with_metadata(metadata)
+            .with_details([1, 2, 3, 4]);
+
+        let status = Status::from_headers(&status.to_headers()).unwrap().unwrap();
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), Some("gone"));
+        assert_eq!(status.details(), Some(vec![1, 2, 3, 4]));
+        let metadata = status.metadata();
+        assert_eq!(metadata.get_all("x-reason").collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(metadata.get_bin("x-raw"), Some(vec![0, 255]));
+        // The status itself isn't in it.
+        assert_eq!(metadata.len(), 4);
+    }
+
+    /// The headers of the protocol are neither sent from the metadata nor
+    /// received into it.
+    #[test]
+    fn reserved_headers() {
+        let mut metadata = Metadata::new();
+        for name in RESERVED_HEADERS {
+            metadata.append(name, "0");
+        }
+        metadata.append("x-reason", "a");
+
+        let status = Status::new(Code::NotFound).with_metadata(metadata.clone());
+        let headers = status.to_headers();
+        assert_eq!(headers.len(), 2);
+        assert_eq!(headers["grpc-status"], "5");
+        assert_eq!(headers["x-reason"], "a");
+
+        let status = Status::from_headers(&metadata.headers).unwrap().unwrap();
+        assert_eq!(status.metadata().len(), 1);
+        assert_eq!(status.metadata().get("x-reason"), Some("a"));
+    }
+
+    #[test]
+    fn metadata_replaces_details() {
+        let status = Status::new(Code::NotFound).with_details([1]);
+        // A handler may use this to keep those of an upstream error private.
+        let status = status.with_metadata(Metadata::new());
+        assert_eq!(status.details(), None);
+        assert_eq!(status.to_headers().len(), 1);
+    }
+
+    /// An invalid `grpc-message` is decoded as far as possible, not dropped.
+    #[test]
+    fn invalid_message() {
+        // Raw UTF-8 instead of percent-encoded.
+        assert_eq!(
+            message_of("用户不存在".as_bytes()).as_deref(),
+            Some("用户不存在")
+        );
+        // An escape cut in the middle of a character.
+        assert_eq!(
+            message_of(b"user %E7%94%A8%E6%88").as_deref(),
+            Some("user 用\u{FFFD}")
+        );
+        // Invalid escapes are kept.
+        assert_eq!(message_of(b"100% %zz").as_deref(), Some("100% %zz"));
     }
 }

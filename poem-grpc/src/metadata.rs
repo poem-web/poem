@@ -1,10 +1,36 @@
 //! Metadata related types
 
-use std::str::FromStr;
+use std::{slice::Split, str::FromStr};
 
-use base64::engine::{Engine, general_purpose::STANDARD_NO_PAD};
+use base64::{
+    alphabet,
+    engine::{
+        DecodePaddingMode, Engine,
+        general_purpose::{GeneralPurpose, NO_PAD},
+    },
+};
 use http::HeaderName;
 use poem::http::{HeaderMap, HeaderValue};
+
+/// The encoding of binary values: sent without padding, and accepted with or
+/// without it, as the gRPC spec requires.
+const BASE64: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    NO_PAD.with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+/// The encoded values joined in a binary header.
+type BinaryValues<'a> = Split<'a, u8, fn(&u8) -> bool>;
+
+/// Splits the value of a binary header into its encoded values, since a peer
+/// or proxy may join several with `,`.
+fn split_binary_value(value: &HeaderValue) -> BinaryValues<'_> {
+    value.as_bytes().split(|byte| *byte == b',')
+}
+
+fn decode_binary_value(value: &[u8]) -> Option<Vec<u8>> {
+    BASE64.decode(value.trim_ascii()).ok()
+}
 
 /// A metadata map
 #[derive(Debug, Clone, Default)]
@@ -76,7 +102,8 @@ impl Metadata {
     pub fn get_bin(&self, key: impl AsRef<str>) -> Option<Vec<u8>> {
         self.headers
             .get(format!("{}-bin", key.as_ref()))
-            .and_then(|value| STANDARD_NO_PAD.decode(value.as_bytes()).ok())
+            .and_then(|value| split_binary_value(value).next())
+            .and_then(decode_binary_value)
     }
 
     /// Returns a view of all ascii values associated with a key.
@@ -95,6 +122,7 @@ impl Metadata {
                 .headers
                 .get_all(format!("{}-bin", key.as_ref()))
                 .into_iter(),
+            joined: None,
         }
     }
 
@@ -124,7 +152,7 @@ impl Metadata {
     pub fn append_bin(&mut self, key: impl AsRef<str>, value: impl AsRef<[u8]>) {
         self.headers.append(
             HeaderName::from_str(&format!("{}-bin", key.as_ref())).expect("valid name"),
-            HeaderValue::from_maybe_shared(STANDARD_NO_PAD.encode(value)).expect("valid value"),
+            HeaderValue::from_maybe_shared(BASE64.encode(value)).expect("valid value"),
         );
     }
 
@@ -140,7 +168,7 @@ impl Metadata {
     pub fn insert_bin(&mut self, key: impl AsRef<str>, value: impl AsRef<[u8]>) {
         self.headers.insert(
             HeaderName::from_str(&format!("{}-bin", key.as_ref())).expect("valid name"),
-            HeaderValue::from_maybe_shared(STANDARD_NO_PAD.encode(value)).expect("valid value"),
+            HeaderValue::from_maybe_shared(BASE64.encode(value)).expect("valid value"),
         );
     }
 }
@@ -166,17 +194,73 @@ impl<'a> Iterator for GetAll<'a> {
 /// A view to all binary values stored in a single entry.
 pub struct GetBinaryAll<'a> {
     iter: poem::http::header::ValueIter<'a, HeaderValue>,
+    /// The rest of the values joined in the current header.
+    joined: Option<BinaryValues<'a>>,
 }
 
 impl Iterator for GetBinaryAll<'_> {
     type Item = Vec<u8>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        for value in &mut self.iter {
-            if let Ok(value) = STANDARD_NO_PAD.decode(value.as_bytes()) {
+        loop {
+            if let Some(joined) = &mut self.joined
+                && let Some(value) = joined.find_map(decode_binary_value)
+            {
                 return Some(value);
             }
+            self.joined = Some(split_binary_value(self.iter.next()?));
         }
-        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn metadata(values: &[&'static str]) -> Metadata {
+        let mut metadata = Metadata::new();
+        for value in values {
+            metadata.append("x-raw-bin", *value);
+        }
+        metadata
+    }
+
+    fn all(metadata: &Metadata) -> Vec<Vec<u8>> {
+        metadata.get_bin_all("x-raw").collect()
+    }
+
+    #[test]
+    fn binary_values() {
+        let mut metadata = Metadata::new();
+        for value in [&b"a"[..], b"", b"ab", b"abc"] {
+            metadata.append_bin("x-raw", value);
+        }
+        // Sent without padding, as the gRPC spec recommends.
+        assert_eq!(metadata.get("x-raw-bin"), Some("YQ"));
+        assert_eq!(metadata.get_bin("x-raw"), Some(b"a".to_vec()));
+        assert_eq!(all(&metadata), [&b"a"[..], b"", b"ab", b"abc"]);
+        assert_eq!(metadata.get_bin("x-other"), None);
+    }
+
+    #[test]
+    fn padded_binary_values() {
+        let metadata = metadata(&["YQ==", "YWI=", "YWJj"]);
+        assert_eq!(metadata.get_bin("x-raw"), Some(b"a".to_vec()));
+        assert_eq!(all(&metadata), [&b"a"[..], b"ab", b"abc"]);
+    }
+
+    /// Several values of a key may arrive joined into one header.
+    #[test]
+    fn joined_binary_values() {
+        let metadata = metadata(&["YQ==,YWI, YWJj", "YQ"]);
+        assert_eq!(metadata.get_bin("x-raw"), Some(b"a".to_vec()));
+        assert_eq!(all(&metadata), [&b"a"[..], b"ab", b"abc", b"a"]);
+    }
+
+    #[test]
+    fn invalid_binary_values() {
+        let metadata = metadata(&["!,YQ", "?", "YWI"]);
+        assert_eq!(metadata.get_bin("x-raw"), None);
+        assert_eq!(all(&metadata), [&b"a"[..], b"ab"]);
     }
 }
