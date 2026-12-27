@@ -276,6 +276,25 @@ use it.
   `MethodType` before calling the server, so server middlewares see what they
   would see over the network.
 
+### Metadata of errors
+
+The metadata of a `Status` now reaches the client, which finds it in the
+`Status` of the failed call. Both sides used to drop it. Review handlers that:
+
+- **Set it with `Status::with_metadata`.** It had no effect; check that clients
+  may see it. Metadata over the client's header size limit (16 KiB by default
+  for `poem-grpc` clients) makes the call fail with another status.
+- **Return the error of a call to another service**, e.g. with `?`. The client
+  now gets that service's metadata and error details as well. To keep them
+  private, replace them:
+
+  ```rust
+  let resp = client
+      .get_user(req)
+      .await
+      .map_err(|status| status.with_metadata(Metadata::new()))?;
+  ```
+
 ## MCP server 0.4
 
 For hand-written protocol integrations:

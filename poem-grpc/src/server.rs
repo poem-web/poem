@@ -368,16 +368,33 @@ mod tests {
         }
     }
 
-    /// Serves `Subtract` at `/unary` and `items` at `/stream` over HTTP/2, and
-    /// returns a client for it and the flag set when `items` was read to its
-    /// end.
+    /// Responds to a unary call with the first of `items`.
+    impl UnaryService<i32> for Items {
+        type Response = i32;
+
+        async fn call(&self, _request: GrpcRequest<i32>) -> Result<GrpcResponse<i32>, Status> {
+            self.items[0].clone().map(GrpcResponse::new)
+        }
+    }
+
+    /// Serves `Subtract` at `/unary`, and `items` at `/stream` and its first
+    /// one at `/first`, over HTTP/2, and returns a client for it and the flag
+    /// set when `items` was read to its end.
     async fn serve(items: Vec<Result<i32, Status>>) -> (GrpcClient, Arc<AtomicBool>) {
         let drained = Arc::new(AtomicBool::new(false));
         let items = Items {
             items,
             drained: drained.clone(),
         };
+        let first = items.clone();
         let app = poem::Route::new()
+            .at(
+                "/first",
+                poem::endpoint::make(move |req| {
+                    let first = first.clone();
+                    async move { GrpcServer::new(I32Codec, None, &[]).unary(first, req).await }
+                }),
+            )
             .at(
                 "/unary",
                 poem::endpoint::make(|req| async move {
@@ -480,5 +497,49 @@ mod tests {
         let status = status.unwrap();
         assert_eq!(status.code(), Code::NotFound);
         assert_eq!(status.message(), Some("gone"));
+    }
+
+    /// The metadata and details of an error reach the client, whether the
+    /// status is sent in the headers or in the trailers, and are passed on by
+    /// a server that fails with the error it received.
+    #[tokio::test]
+    async fn error_metadata() {
+        let mut metadata = Metadata::new();
+        metadata.append("x-reason", "a");
+        metadata.append("x-reason", "b");
+        metadata.append_bin("x-raw", [0, 255]);
+        // Would replace the status, or make h2 refuse the trailers.
+        metadata.append("grpc-status", "0");
+        metadata.append("content-length", "3");
+        metadata.append("connection", "close");
+        let mut in_headers = Status::new(Code::NotFound)
+            .with_message("gone")
+            .with_metadata(metadata)
+            .with_details([1, 2, 3, 4]);
+        let mut in_trailers = in_headers.clone();
+
+        for _ in 0..2 {
+            let (cli, _) = serve(vec![Err(in_headers)]).await;
+            in_headers = cli
+                .unary("/first", I32Codec, GrpcRequest::new(0))
+                .await
+                .unwrap_err();
+            let (cli, _) = serve(vec![Ok(1), Err(in_trailers)]).await;
+            let (messages, status) = stream(&cli).await;
+            assert_eq!(messages, [1]);
+            in_trailers = status.unwrap();
+
+            for status in [&in_headers, &in_trailers] {
+                assert_eq!(status.code(), Code::NotFound);
+                assert_eq!(status.message(), Some("gone"));
+                assert_eq!(status.details(), Some(vec![1, 2, 3, 4]));
+                let metadata = status.metadata();
+                assert_eq!(metadata.get_all("x-reason").collect::<Vec<_>>(), ["a", "b"]);
+                assert_eq!(metadata.get_bin("x-raw"), Some(vec![0, 255]));
+                for name in ["grpc-status", "content-length", "connection"] {
+                    assert!(!metadata.contains_key(name), "{name}");
+                }
+            }
+        }
     }
 }

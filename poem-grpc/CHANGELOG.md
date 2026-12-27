@@ -13,6 +13,7 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Upgrade to Poem 4 and require Rust 1.94. Update `poem-grpc` and `poem-grpc-build` together, then regenerate checked-in generated code. [Migration guide](../docs/migration-4.0.md)
 - Use the 0.6 runtime/build release line for generated APIs referring to Poem 4 types. Prost remains on 0.14; this release updates it to 0.14.4 and migrates the generator to Syn 3/prettyplease 0.3. [#1198](https://github.com/poem-web/poem/pull/1198)
 - The client fails a call with the code the gRPC spec gives its error instead of `Internal`: `Unavailable` if it can't reach the server or the connection breaks before the response arrives, and for a non-200 response without `grpc-status`, `Unauthenticated` (401), `PermissionDenied` (403), `Unimplemented` (404), `Unavailable` (429, 502, 503, 504), `Internal` (400) or `Unknown` (any other). A non-200 response with a `grpc-status` fails with that status instead, and a missing or invalid `grpc-status` is `Unknown`. Code matching on `Internal` for these errors needs updating.
+- Send the metadata of an error `Status` to the client, and return it in the `Status` of a failed client call. Both sides used to drop it. A handler that fails with a `Status` it got from another service, e.g. through `?`, therefore passes on that service's metadata and error details too; replace them with `Status::with_metadata`, or build a new `Status`, to keep them private. Headers that gRPC or HTTP use themselves, such as `grpc-status`, `content-type`, `server` or `set-cookie`, are left out, but any other header of a response without messages is part of the metadata.
 
 ## Fixed
 
@@ -27,8 +28,11 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Keep a `grpc-message` that isn't validly encoded instead of dropping it: raw bytes and invalid escapes are kept, and invalid UTF-8 is replaced with U+FFFD, as the gRPC spec requires.
 - End a server response with an `Internal` status when one of its messages fails to encode. The message used to be skipped and the response ended with an OK status, so a streaming client silently missed it and a unary client reported `missing response message` instead of the encoder's error.
 
+- Accept padded base64 in binary metadata, and several values joined with `,` in one header, as the gRPC spec requires. `Metadata::get_bin` returned `None` for them, and `get_bin_all` skipped them.
+
 ## Added
 
+- Add `Status::with_details` and `Status::details` for the error details in `grpc-status-details-bin`, as encoded bytes.
 - Add `RouteGrpc::with_reflection`, whose `ListServices` advertises the services added to the router that the registered descriptors define, plus reflection itself, instead of every service in the descriptors. Add `Reflection::advertise_services` to narrow the advertised list down to the given names, in that order (the reflection service itself stays listed only if named, see `Reflection::SERVICE_NAMES`). Symbol and file lookups are unaffected, and adding `Reflection::build()` via `add_service` keeps advertising every service in the descriptors. [#1223](https://github.com/poem-web/poem/pull/1223)
 - Add `MethodType` so middlewares can tell streaming calls from unary ones, e.g. to skip a request timeout on client streams. See its docs for which middlewares see it. [#1231](https://github.com/poem-web/poem/pull/1231)
 - Add `RouteGrpc::middleware` to apply a middleware to all services, and `Service::METHODS`, the `MethodType` table of a service. [#1231](https://github.com/poem-web/poem/pull/1231)
