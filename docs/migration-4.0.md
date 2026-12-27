@@ -276,7 +276,7 @@ use it.
   `MethodType` before calling the server, so server middlewares see what they
   would see over the network.
 
-### Metadata of errors
+### Metadata of errors and trailers
 
 The metadata of a `Status` now reaches the client, which finds it in the
 `Status` of the failed call. Both sides used to drop it. Review handlers that:
@@ -294,6 +294,11 @@ The metadata of a `Status` now reaches the client, which finds it in the
       .await
       .map_err(|status| status.with_metadata(Metadata::new()))?;
   ```
+
+A successful response has trailers now (`Response::trailers`). A handler that
+returns the `Response` of a call to another service passes them on, as it
+already did with the metadata. To drop them, replace them with
+`resp.with_trailers(Trailers::new())`.
 
 ## MCP server 0.4
 

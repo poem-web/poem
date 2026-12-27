@@ -18,6 +18,7 @@ use rustls::ClientConfig as TlsClientConfig;
 
 use crate::{
     Code, CompressionEncoding, Metadata, MethodType, Request, Response, Status, Streaming,
+    Trailers,
     codec::Codec,
     compression::get_incoming_encodings,
     connector::HttpsConnector,
@@ -293,11 +294,13 @@ impl GrpcClient {
 
         let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
         let body = resp.take_body();
+        let trailers = Trailers::new();
         let message = decode_single_response_message(
             codec.decoder(),
             resp.headers(),
             body,
             incoming_encoding,
+            &trailers,
         )
         .await?;
         Ok(Response {
@@ -305,6 +308,7 @@ impl GrpcClient {
                 headers: std::mem::take(resp.headers_mut()),
             },
             message,
+            trailers,
         })
     }
 
@@ -339,11 +343,13 @@ impl GrpcClient {
 
             let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
             let body = resp.take_body();
+            let trailers = Trailers::new();
             let message = decode_single_response_message(
                 codec.decoder(),
                 resp.headers(),
                 body,
                 incoming_encoding,
+                &trailers,
             )
             .await?;
             Ok(Response {
@@ -351,6 +357,7 @@ impl GrpcClient {
                     headers: std::mem::take(resp.headers_mut()),
                 },
                 message,
+                trailers,
             })
         }
         .await;
@@ -386,14 +393,21 @@ impl GrpcClient {
 
         let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
         let body = resp.take_body();
-        let stream =
-            create_decode_response_body(codec.decoder(), resp.headers(), body, incoming_encoding)?;
+        let trailers = Trailers::new();
+        let stream = create_decode_response_body(
+            codec.decoder(),
+            resp.headers(),
+            body,
+            incoming_encoding,
+            trailers.clone(),
+        )?;
 
         Ok(Response {
             metadata: Metadata {
                 headers: std::mem::take(resp.headers_mut()),
             },
             message: stream,
+            trailers,
         })
     }
 
@@ -428,11 +442,13 @@ impl GrpcClient {
 
             let incoming_encoding = check_response(&mut resp, &self.accept_compressed).await?;
             let body = resp.take_body();
+            let trailers = Trailers::new();
             let stream = create_decode_response_body(
                 codec.decoder(),
                 resp.headers(),
                 body,
                 incoming_encoding,
+                trailers.clone(),
             )?;
 
             Ok(Response {
@@ -440,14 +456,20 @@ impl GrpcClient {
                     headers: std::mem::take(resp.headers_mut()),
                 },
                 message: stream,
+                trailers,
             })
         }
         .await;
         // The call fails because the request was cut short, not for the error
         // that caused on the way back, also while reading the responses.
         match res {
-            Ok(Response { metadata, message }) => Ok(Response {
+            Ok(Response {
                 metadata,
+                message,
+                trailers,
+            }) => Ok(Response {
+                metadata,
+                trailers,
                 message: Streaming::new(
                     message.map_err(move |status| request_error.get().unwrap_or(status)),
                 ),

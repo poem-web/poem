@@ -32,6 +32,7 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 
 ## Added
 
+- Add `Trailers`, the metadata sent after the messages of a response: a handler attaches it with `Response::with_trailers` and can set values until its response stream ends, and a client reads it from `Response::trailers`. A handler that returns the `Response` it got from another service passes on its trailers, like its metadata, and can add its own.
 - Add `Status::with_details` and `Status::details` for the error details in `grpc-status-details-bin`, as encoded bytes.
 - Add `RouteGrpc::with_reflection`, whose `ListServices` advertises the services added to the router that the registered descriptors define, plus reflection itself, instead of every service in the descriptors. Add `Reflection::advertise_services` to narrow the advertised list down to the given names, in that order (the reflection service itself stays listed only if named, see `Reflection::SERVICE_NAMES`). Symbol and file lookups are unaffected, and adding `Reflection::build()` via `add_service` keeps advertising every service in the descriptors. [#1223](https://github.com/poem-web/poem/pull/1223)
 - Add `MethodType` so middlewares can tell streaming calls from unary ones, e.g. to skip a request timeout on client streams. See its docs for which middlewares see it. [#1231](https://github.com/poem-web/poem/pull/1231)

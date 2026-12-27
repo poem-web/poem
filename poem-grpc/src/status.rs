@@ -389,6 +389,10 @@ impl Status {
         &self.metadata
     }
 
+    pub(crate) fn into_metadata(self) -> Metadata {
+        *self.metadata
+    }
+
     /// Returns a mutable reference to the metadata.
     #[inline]
     pub fn metadata_mut(&mut self) -> &mut Metadata {
@@ -436,7 +440,7 @@ impl Status {
     }
 }
 
-fn without_reserved_headers(headers: &HeaderMap) -> HeaderMap {
+pub(crate) fn without_reserved_headers(headers: &HeaderMap) -> HeaderMap {
     headers
         .iter()
         .filter(|(name, _)| !RESERVED_HEADERS.contains(&name.as_str()))

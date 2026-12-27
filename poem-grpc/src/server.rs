@@ -79,11 +79,16 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
 
         match res {
             Ok(grpc_resp) => {
-                let GrpcResponse { metadata, message } = grpc_resp;
+                let GrpcResponse {
+                    metadata,
+                    message,
+                    trailers,
+                } = grpc_resp;
                 let body = create_encode_response_body(
                     self.codec.encoder(),
                     Streaming::new(futures_util::stream::once(async move { Ok(message) })),
                     self.send_compressed,
+                    trailers,
                 );
                 update_http_response(&mut resp, metadata, body, self.send_compressed);
             }
@@ -121,11 +126,16 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
 
         match res {
             Ok(grpc_resp) => {
-                let GrpcResponse { metadata, message } = grpc_resp;
+                let GrpcResponse {
+                    metadata,
+                    message,
+                    trailers,
+                } = grpc_resp;
                 let body = create_encode_response_body(
                     self.codec.encoder(),
                     Streaming::new(futures_util::stream::once(async move { Ok(message) })),
                     self.send_compressed,
+                    trailers,
                 );
                 update_http_response(&mut resp, metadata, body, self.send_compressed);
             }
@@ -170,11 +180,16 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
 
         match res {
             Ok(grpc_resp) => {
-                let GrpcResponse { metadata, message } = grpc_resp;
+                let GrpcResponse {
+                    metadata,
+                    message,
+                    trailers,
+                } = grpc_resp;
                 let body = create_encode_response_body(
                     self.codec.encoder(),
                     message,
                     self.send_compressed,
+                    trailers,
                 );
                 update_http_response(&mut resp, metadata, body, self.send_compressed);
             }
@@ -214,11 +229,16 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
 
         match res {
             Ok(grpc_resp) => {
-                let GrpcResponse { metadata, message } = grpc_resp;
+                let GrpcResponse {
+                    metadata,
+                    message,
+                    trailers,
+                } = grpc_resp;
                 let body = create_encode_response_body(
                     self.codec.encoder(),
                     message,
                     self.send_compressed,
+                    trailers,
                 );
                 update_http_response(&mut resp, metadata, body, self.send_compressed);
             }
@@ -284,7 +304,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        ClientConfig,
+        ClientConfig, Trailers,
         client::GrpcClient,
         codec::{Decoder, Encoder},
     };
@@ -414,19 +434,23 @@ mod tests {
                     }
                 }),
             );
+        (client(app).await, drained)
+    }
+
+    /// Serves `app` over HTTP/2 and returns a client for it.
+    async fn client(app: impl poem::Endpoint + 'static) -> GrpcClient {
         let acceptor = TcpListener::bind("127.0.0.1:0")
             .into_acceptor()
             .await
             .unwrap();
         let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
         tokio::spawn(Server::new_with_acceptor(acceptor).run(app));
-        let cli = GrpcClient::new(
+        GrpcClient::new(
             ClientConfig::builder()
                 .uri(format!("http://{addr}"))
                 .build()
                 .unwrap(),
-        );
-        (cli, drained)
+        )
     }
 
     /// Calls `/stream` and returns the messages received before the stream's
@@ -541,5 +565,267 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Responds to every kind of call with trailers, or with the response of
+    /// the same call on a client, if any.
+    #[derive(Clone)]
+    struct Trailing(Option<GrpcClient>);
+
+    impl Trailing {
+        fn set(trailers: &Trailers) {
+            trailers.append("x-count", "1");
+            trailers.append("x-count", "2");
+            trailers.insert_bin("x-raw", [0, 255]);
+            // Would replace the status, or make h2 refuse the trailers.
+            trailers.insert("grpc-status", "13");
+            trailers.insert("connection", "close");
+        }
+
+        fn single() -> GrpcResponse<i32> {
+            let trailers = Trailers::new();
+            Self::set(&trailers);
+            GrpcResponse::new(1).with_trailers(trailers)
+        }
+
+        /// Sets the trailers after the last message.
+        fn streaming() -> GrpcResponse<Streaming<i32>> {
+            let trailers = Trailers::new();
+            let handle = trailers.clone();
+            GrpcResponse::new_streaming(async_stream::try_stream! {
+                yield 1;
+                yield 2;
+                Self::set(&handle);
+            })
+            .with_trailers(trailers)
+        }
+
+        fn assert(trailers: &Trailers) {
+            let metadata = trailers.metadata();
+            assert_eq!(metadata.get_all("x-count").collect::<Vec<_>>(), ["1", "2"]);
+            assert_eq!(metadata.get_bin("x-raw"), Some(vec![0, 255]));
+            assert_eq!(metadata.len(), 3);
+        }
+    }
+
+    impl UnaryService<i32> for Trailing {
+        type Response = i32;
+
+        async fn call(&self, request: GrpcRequest<i32>) -> Result<GrpcResponse<i32>, Status> {
+            match &self.0 {
+                Some(cli) => cli.unary("/unary", I32Codec, request).await,
+                None => Ok(Self::single()),
+            }
+        }
+    }
+
+    impl ClientStreamingService<i32> for Trailing {
+        type Response = i32;
+
+        async fn call(
+            &self,
+            request: GrpcRequest<Streaming<i32>>,
+        ) -> Result<GrpcResponse<i32>, Status> {
+            match &self.0 {
+                Some(cli) => cli.client_streaming("/client", I32Codec, request).await,
+                None => Ok(Self::single()),
+            }
+        }
+    }
+
+    impl ServerStreamingService<i32> for Trailing {
+        type Response = i32;
+
+        async fn call(
+            &self,
+            request: GrpcRequest<i32>,
+        ) -> Result<GrpcResponse<Streaming<i32>>, Status> {
+            match &self.0 {
+                Some(cli) => cli.server_streaming("/server", I32Codec, request).await,
+                None => Ok(Self::streaming()),
+            }
+        }
+    }
+
+    impl BidirectionalStreamingService<i32> for Trailing {
+        type Response = i32;
+
+        async fn call(
+            &self,
+            request: GrpcRequest<Streaming<i32>>,
+        ) -> Result<GrpcResponse<Streaming<i32>>, Status> {
+            match &self.0 {
+                Some(cli) => {
+                    cli.bidirectional_streaming("/bidi", I32Codec, request)
+                        .await
+                }
+                None => Ok(Self::streaming()),
+            }
+        }
+    }
+
+    /// The trailers of every kind of call reach the client, and are passed on
+    /// by a server that returns the response it received.
+    #[tokio::test]
+    async fn response_trailers() {
+        macro_rules! route {
+            ($service:expr, $method:ident) => {{
+                let service = $service.clone();
+                poem::endpoint::make(move |req| {
+                    let service = service.clone();
+                    async move {
+                        GrpcServer::new(I32Codec, None, &[])
+                            .$method(service, req)
+                            .await
+                    }
+                })
+            }};
+        }
+
+        let mut upstream = None;
+        for _ in 0..2 {
+            let service = Trailing(upstream.take());
+            let cli = client(
+                poem::Route::new()
+                    .at("/unary", route!(service, unary))
+                    .at("/client", route!(service, client_streaming))
+                    .at("/server", route!(service, server_streaming))
+                    .at("/bidi", route!(service, bidirectional_streaming)),
+            )
+            .await;
+            let input = || GrpcRequest::new_streaming(futures_util::stream::iter([Ok(0)]));
+
+            let resp = cli
+                .unary("/unary", I32Codec, GrpcRequest::new(0))
+                .await
+                .unwrap();
+            Trailing::assert(resp.trailers());
+            assert!(!resp.metadata().contains_key("x-count"));
+            let resp = cli
+                .client_streaming("/client", I32Codec, input())
+                .await
+                .unwrap();
+            Trailing::assert(resp.trailers());
+
+            for resp in [
+                cli.server_streaming("/server", I32Codec, GrpcRequest::new(0))
+                    .await,
+                cli.bidirectional_streaming("/bidi", I32Codec, input())
+                    .await,
+            ] {
+                let resp = resp.unwrap();
+                let trailers = resp.trailers().clone();
+                let mut stream = resp.into_inner();
+                assert_eq!(stream.try_next().await.unwrap(), Some(1));
+                assert!(trailers.metadata().is_empty());
+                assert_eq!(stream.try_next().await.unwrap(), Some(2));
+                assert_eq!(stream.try_next().await.unwrap(), None);
+                Trailing::assert(&trailers);
+            }
+            upstream = Some(cli);
+        }
+    }
+
+    /// A response stream that ends with an error still sends the trailers,
+    /// which the client returns in the error only.
+    #[tokio::test]
+    async fn trailers_with_error() {
+        struct Fail;
+
+        impl ServerStreamingService<i32> for Fail {
+            type Response = i32;
+
+            async fn call(
+                &self,
+                _request: GrpcRequest<i32>,
+            ) -> Result<GrpcResponse<Streaming<i32>>, Status> {
+                let trailers = Trailers::new();
+                trailers.insert("x-count", "1");
+                trailers.append("x-both", "trailers");
+                trailers.append("x-both", "trailers");
+                let mut metadata = Metadata::new();
+                metadata.insert("x-reason", "a");
+                metadata.insert("x-both", "status");
+                let status = Status::new(Code::NotFound).with_metadata(metadata);
+                Ok(
+                    GrpcResponse::new_streaming(futures_util::stream::iter([Ok(1), Err(status)]))
+                        .with_trailers(trailers),
+                )
+            }
+        }
+
+        let cli = client(poem::endpoint::make(|req| async move {
+            GrpcServer::new(I32Codec, None, &[])
+                .server_streaming(Fail, req)
+                .await
+        }))
+        .await;
+        let resp = cli
+            .server_streaming("/", I32Codec, GrpcRequest::new(0))
+            .await
+            .unwrap();
+        let trailers = resp.trailers().clone();
+        let mut stream = resp.into_inner();
+        assert_eq!(stream.try_next().await.unwrap(), Some(1));
+        let status = stream.try_next().await.unwrap_err();
+        assert_eq!(status.code(), Code::NotFound);
+        let metadata = status.metadata();
+        assert_eq!(metadata.get("x-count"), Some("1"));
+        assert_eq!(metadata.get("x-reason"), Some("a"));
+        assert_eq!(metadata.get_all("x-both").collect::<Vec<_>>(), ["status"]);
+        assert!(trailers.metadata().is_empty());
+    }
+
+    /// A handler can add trailers to a response it passes on, before the
+    /// trailers of that response have arrived.
+    #[tokio::test]
+    async fn trailers_added_to_forwarded_response() {
+        #[derive(Clone)]
+        struct Gateway(GrpcClient);
+
+        impl ServerStreamingService<i32> for Gateway {
+            type Response = i32;
+
+            async fn call(
+                &self,
+                request: GrpcRequest<i32>,
+            ) -> Result<GrpcResponse<Streaming<i32>>, Status> {
+                let resp = self.0.server_streaming("/", I32Codec, request).await?;
+                resp.trailers().insert("x-gateway", "1");
+                resp.trailers().insert("x-count", "3");
+                Ok(resp)
+            }
+        }
+
+        let upstream = Gateway(
+            client(poem::endpoint::make(|req| async move {
+                GrpcServer::new(I32Codec, None, &[])
+                    .server_streaming(Trailing(None), req)
+                    .await
+            }))
+            .await,
+        );
+        let cli = client(poem::endpoint::make(move |req| {
+            let upstream = upstream.clone();
+            async move {
+                GrpcServer::new(I32Codec, None, &[])
+                    .server_streaming(upstream, req)
+                    .await
+            }
+        }))
+        .await;
+        let resp = cli
+            .server_streaming("/", I32Codec, GrpcRequest::new(0))
+            .await
+            .unwrap();
+        let trailers = resp.trailers().clone();
+        let messages: Vec<i32> = resp.into_inner().try_collect().await.unwrap();
+        assert_eq!(messages, [1, 2]);
+
+        let metadata = trailers.metadata();
+        assert_eq!(metadata.get_bin("x-raw"), Some(vec![0, 255]));
+        assert_eq!(metadata.get("x-gateway"), Some("1"));
+        // Its own values replace those it received.
+        assert_eq!(metadata.get_all("x-count").collect::<Vec<_>>(), ["3"]);
     }
 }

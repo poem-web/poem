@@ -11,9 +11,10 @@ use poem::Body;
 use sync_wrapper::SyncStream;
 
 use crate::{
-    Code, CompressionEncoding, Status, Streaming,
+    Code, CompressionEncoding, Status, Streaming, Trailers,
     client::BoxBody,
     codec::{Decoder, Encoder},
+    status::without_reserved_headers,
 };
 
 async fn encode_data_frame<T: Encoder>(
@@ -160,7 +161,7 @@ pub(crate) fn create_decode_request_body<T: Decoder>(
 }
 
 /// Encodes the messages of a response, followed by the trailers carrying its
-/// status.
+/// status and `trailers`, which are read at that point.
 ///
 /// An error from `stream`, or a message that fails to encode, ends the
 /// response with that error as its status: `stream` is not read any further,
@@ -169,6 +170,7 @@ pub(crate) fn create_encode_response_body<T: Encoder>(
     mut encoder: T,
     mut stream: Streaming<T::Item>,
     compression: Option<CompressionEncoding>,
+    trailers: Trailers,
 ) -> Body {
     let stream = async_stream::stream! {
         let mut buf = BytesMut::new();
@@ -190,7 +192,10 @@ pub(crate) fn create_encode_response_body<T: Encoder>(
             }
         }
 
-        yield Ok(Frame::trailers(status.to_headers()));
+        let mut headers = without_reserved_headers(&trailers.metadata().headers);
+        // Replaces the values of a key in both.
+        headers.extend(status.to_headers());
+        yield Ok(Frame::trailers(headers));
     };
 
     BodyExt::boxed(StreamBody::new(SyncStream::new(stream))).into()
@@ -297,7 +302,8 @@ pub(crate) async fn discard_body(body: Body) {
     }
 }
 
-/// Decodes the only message of a non-server-streaming response.
+/// Decodes the only message of a non-server-streaming response, and sets
+/// `trailers` if it is successful.
 ///
 /// The body is read up to the trailers even after an error, since the status
 /// is only known from them and dropping the body early resets the stream. A
@@ -307,6 +313,7 @@ pub(crate) async fn decode_single_response_message<T: Decoder>(
     headers: &HeaderMap,
     body: Body,
     compression: Option<CompressionEncoding>,
+    trailers: &Trailers,
 ) -> Result<T::Item, Status> {
     // check is trailers-only
     if let Some(status) = Status::from_headers(headers)? {
@@ -355,11 +362,12 @@ pub(crate) async fn decode_single_response_message<T: Decoder>(
             Err(frame) => frame,
         };
 
-        if let Ok(trailers) = frame.into_trailers() {
-            let status = Status::from_headers(&trailers)?.ok_or_else(missing_grpc_status)?;
+        if let Ok(headers) = frame.into_trailers() {
+            let status = Status::from_headers(&headers)?.ok_or_else(missing_grpc_status)?;
             if !status.is_ok() {
                 return Err(status);
             }
+            trailers.receive(status.into_metadata());
             return match result {
                 Some(result) => result,
                 None => {
@@ -395,15 +403,19 @@ fn missing_grpc_status() -> Status {
     Status::new(Code::Unknown).with_message("missing grpc-status")
 }
 
+/// Decodes the messages of a streaming response, and sets `trailers` at its
+/// end if it is successful.
 pub(crate) fn create_decode_response_body<T: Decoder>(
     mut decoder: T,
     headers: &HeaderMap,
     body: Body,
     compression: Option<CompressionEncoding>,
+    trailers: Trailers,
 ) -> Result<Streaming<T::Item>, Status> {
     // check is trailers-only
     if let Some(status) = Status::from_headers(headers)? {
         return if status.is_ok() {
+            trailers.receive(status.into_metadata());
             Ok(Streaming::new(futures_util::stream::empty()))
         } else {
             Err(status)
@@ -436,6 +448,8 @@ pub(crate) fn create_decode_response_body<T: Decoder>(
         let status = status.ok_or_else(|| Status::new(Code::Internal).with_message("missing trailers"))?;
         if !status.is_ok() {
             Err(status)?;
+        } else {
+            trailers.receive(status.into_metadata());
         }
     }))
 }
@@ -481,9 +495,14 @@ mod tests {
         let body = Body::from_bytes_stream(bytes_stream);
 
         let mut codec = ProstCodec::<TestMsg, TestMsg>::default();
-        let mut streaming =
-            create_decode_response_body(codec.decoder(), &HeaderMap::default(), body, None)
-                .expect("streaming");
+        let mut streaming = create_decode_response_body(
+            codec.decoder(),
+            &HeaderMap::default(),
+            body,
+            None,
+            Trailers::new(),
+        )
+        .expect("streaming");
 
         let stream_msg = streaming
             .try_next()
@@ -580,7 +599,13 @@ mod tests {
     #[tokio::test]
     async fn response_ends_with_ok_trailers() {
         let stream = Streaming::new(futures_util::stream::iter([Ok(1), Ok(2)]));
-        let frames = frames(create_encode_response_body(I32Encoder, stream, None)).await;
+        let frames = frames(create_encode_response_body(
+            I32Encoder,
+            stream,
+            None,
+            Trailers::new(),
+        ))
+        .await;
         assert_eq!(frames.len(), 3);
         assert_eq!(frames[0].as_ref().unwrap().data_ref(), Some(&i32_frame(1)));
         assert_eq!(frames[1].as_ref().unwrap().data_ref(), Some(&i32_frame(2)));
@@ -592,7 +617,13 @@ mod tests {
     #[tokio::test]
     async fn failed_encode_ends_response_with_status() {
         let stream = Streaming::new(futures_util::stream::iter([Ok(1), Ok(-1), Ok(2)]));
-        let frames = frames(create_encode_response_body(I32Encoder, stream, None)).await;
+        let frames = frames(create_encode_response_body(
+            I32Encoder,
+            stream,
+            None,
+            Trailers::new(),
+        ))
+        .await;
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].as_ref().unwrap().data_ref(), Some(&i32_frame(1)));
         assert_eq!(grpc_status(&frames[1]), ("13", Some("negative")));
@@ -613,7 +644,13 @@ mod tests {
                 }
             }),
         ));
-        let frames = frames(create_encode_response_body(I32Encoder, stream, None)).await;
+        let frames = frames(create_encode_response_body(
+            I32Encoder,
+            stream,
+            None,
+            Trailers::new(),
+        ))
+        .await;
         assert_eq!(frames.len(), 2);
         assert_eq!(frames[0].as_ref().unwrap().data_ref(), Some(&i32_frame(1)));
         assert_eq!(grpc_status(&frames[1]), ("5", Some("gone")));
@@ -636,5 +673,25 @@ mod tests {
         assert_eq!(frames[0].as_ref().unwrap().data_ref(), Some(&i32_frame(1)));
         assert!(frames[1].is_err());
         assert_eq!(error.get().unwrap().code(), Code::Internal);
+    }
+
+    /// The headers of a response without messages are its trailers too.
+    #[tokio::test]
+    async fn trailers_only_response_trailers() {
+        let mut headers = HeaderMap::new();
+        headers.insert("grpc-status", "0".parse().unwrap());
+        headers.insert("x-count", "0".parse().unwrap());
+        let trailers = Trailers::new();
+        let mut stream = create_decode_response_body(
+            ProstCodec::<TestMsg, TestMsg>::default().decoder(),
+            &headers,
+            Body::empty(),
+            None,
+            trailers.clone(),
+        )
+        .unwrap();
+        assert_eq!(stream.try_next().await.unwrap(), None);
+        assert_eq!(trailers.metadata().len(), 1);
+        assert_eq!(trailers.get("x-count").as_deref(), Some("0"));
     }
 }
