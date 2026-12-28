@@ -3,9 +3,17 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use poem::{EndpointExt, IntoEndpoint, Middleware, Response, endpoint::BoxEndpoint};
+use poem::{
+    Endpoint, EndpointExt, IntoEndpoint, Middleware, Request, Response, Result,
+    endpoint::BoxEndpoint, error::NotFoundError, http::StatusCode,
+};
 
-use crate::{MethodType, Reflection, Service, method_type::set_method_type};
+use crate::{
+    Code, MethodType, Reflection, Service, Status,
+    codec::{ProstCodec, check_grpc_content_type},
+    method_type::set_method_type,
+    server::status_response,
+};
 
 type BoxedMiddleware =
     Box<dyn FnOnce(BoxEndpoint<'static, Response>) -> BoxEndpoint<'static, Response> + Send>;
@@ -14,6 +22,11 @@ type BoxedMiddleware =
 ///
 /// Middlewares applied with [`RouteGrpc::middleware`] can read the
 /// [`MethodType`] of the called method from the request extensions.
+///
+/// A gRPC request to a method that a service doesn't have is answered with
+/// [`Code::Unimplemented`]. One to an unknown service gets an HTTP 404, which
+/// clients report as the same code, so that other routes can be added to the
+/// endpoint.
 #[derive(Default)]
 pub struct RouteGrpc {
     route: poem::Route,
@@ -43,7 +56,16 @@ impl RouteGrpc {
     {
         self.service_names.push(S::NAME);
         self.method_types.extend(S::METHODS.iter().copied());
-        self.route = self.route.nest(format!("/{}", S::NAME), service);
+        let prefix = format!("/{}", S::NAME);
+        let service = service.into_endpoint();
+        self.route = if S::NAME.is_empty() {
+            // Mounted at `/`, where any path may be that of another route, so
+            // it answers for its own services (see `Reflection::build`).
+            self.route.nest(prefix, service)
+        } else {
+            self.route
+                .nest(prefix, UnknownMethods::new(S::NAME, service))
+        };
         self
     }
 
@@ -176,6 +198,47 @@ impl IntoEndpoint for RouteGrpc {
             .fold(poem::Route::new(), |route, name| {
                 route.nest_no_strip(format!("/{name}"), ep.clone())
             })
+    }
+}
+
+/// Answers a gRPC request to a method `service` doesn't have with
+/// `Unimplemented`, as the gRPC spec requires, instead of an HTTP 404.
+///
+/// Other requests still get the 404, as does a request to an unknown service:
+/// the router only claims the paths of its services, so other routes and a
+/// fallback can be added next to them.
+pub(crate) struct UnknownMethods<E> {
+    service: E,
+    name: &'static str,
+}
+
+impl<E> UnknownMethods<E> {
+    /// `service` must be nested at `/{name}`, which the route strips from the
+    /// paths it sees.
+    pub(crate) fn new(name: &'static str, service: E) -> Self {
+        Self { service, name }
+    }
+}
+
+impl<E: Endpoint<Output = Response>> Endpoint for UnknownMethods<E> {
+    type Output = Response;
+
+    async fn call(&self, req: Request) -> Result<Response> {
+        // The codec doesn't matter: any `application/grpc` request will do.
+        let is_grpc =
+            check_grpc_content_type(&ProstCodec::<(), ()>::default(), req.headers()).is_ok();
+        let uri = req.uri().clone();
+        match self.service.call(req).await {
+            Err(err) if is_grpc && err.is::<NotFoundError>() => {
+                let status = Status::new(Code::Unimplemented).with_message(format!(
+                    "unknown method /{}{}",
+                    self.name,
+                    uri.path()
+                ));
+                Ok(status_response(StatusCode::OK, &status))
+            }
+            res => res,
+        }
     }
 }
 

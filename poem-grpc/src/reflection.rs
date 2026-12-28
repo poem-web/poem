@@ -12,7 +12,7 @@ use prost_types::{
 };
 use v1::{server_reflection_request::MessageRequest, server_reflection_response::MessageResponse};
 
-use crate::{Code, Request, Response, Service, Status, Streaming};
+use crate::{Code, Request, Response, Service, Status, Streaming, route::UnknownMethods};
 
 #[allow(unreachable_pub)]
 #[allow(clippy::enum_variant_names)]
@@ -444,26 +444,30 @@ impl Reflection {
         let this = self.add_file_descriptor_set(FILE_DESCRIPTOR_SET);
         let state = Arc::new(build_state(this));
 
-        let route = poem::Route::new()
-            .nest(
-                format!(
-                    "/{}",
-                    <v1::ServerReflectionServer<V1ReflectionService> as Service>::NAME
-                ),
-                v1::ServerReflectionServer::new(V1ReflectionService {
-                    state: state.clone(),
-                }),
-            )
-            .nest(
-                format!(
-                    "/{}",
-                    <v1alpha::ServerReflectionServer<V1alphaReflectionService> as Service>::NAME
-                ),
-                v1alpha::ServerReflectionServer::new(V1alphaReflectionService { state }),
-            );
+        let route = nest(
+            poem::Route::new(),
+            v1::ServerReflectionServer::new(V1ReflectionService {
+                state: state.clone(),
+            }),
+        );
+        let route = nest(
+            route,
+            v1alpha::ServerReflectionServer::new(V1alphaReflectionService { state }),
+        );
 
         ReflectionServices(route)
     }
+}
+
+/// Adds one of the services of [`Reflection::build`], which are mounted at `/`.
+fn nest<S>(route: poem::Route, service: S) -> poem::Route
+where
+    S: IntoEndpoint<Endpoint = BoxEndpoint<'static, poem::Response>> + Service,
+{
+    route.nest(
+        format!("/{}", S::NAME),
+        UnknownMethods::new(S::NAME, service.into_endpoint()),
+    )
 }
 
 fn build_state(mut this: Reflection) -> State {

@@ -13,6 +13,7 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Upgrade to Poem 4 and require Rust 1.94. Update `poem-grpc` and `poem-grpc-build` together, then regenerate checked-in generated code. [Migration guide](../docs/migration-4.0.md)
 - Use the 0.6 runtime/build release line for generated APIs referring to Poem 4 types. Prost remains on 0.14; this release updates it to 0.14.4 and migrates the generator to Syn 3/prettyplease 0.3. [#1198](https://github.com/poem-web/poem/pull/1198)
 - The client fails a call with the code the gRPC spec gives its error instead of `Internal`: `Unavailable` if it can't reach the server or the connection breaks before the response arrives, and for a non-200 response without `grpc-status`, `Unauthenticated` (401), `PermissionDenied` (403), `Unimplemented` (404), `Unavailable` (429, 502, 503, 504), `Internal` (400) or `Unknown` (any other). A non-200 response with a `grpc-status` fails with that status instead, and a missing or invalid `grpc-status` is `Unknown`. Code matching on `Internal` for these errors needs updating.
+- Servers reject a request that isn't gRPC before calling the handler: one whose `content-type` isn't `application/grpc`, with any `+format` or parameters, or one that the codec accepts (`Codec::CONTENT_TYPES` or `Codec::check_content_type`), with HTTP 415 as the gRPC spec recommends, and one whose method isn't `POST` with HTTP 405 as in grpc-go. Any type and method used to be accepted. Hand-written clients and tests that don't set the `content-type` need to.
 
 ## Fixed
 
@@ -26,6 +27,9 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Percent-encode `%` in `grpc-message`, so a status message containing `%` (e.g. `code %41` or `10%AB`) is no longer decoded into different text or lost.
 - Keep a `grpc-message` that isn't validly encoded instead of dropping it: raw bytes and invalid escapes are kept, and invalid UTF-8 is replaced with U+FFFD, as the gRPC spec requires.
 - End a server response with an `Internal` status when one of its messages fails to encode. The message used to be skipped and the response ended with an OK status, so a streaming client silently missed it and a unary client reported `missing response message` instead of the encoder's error.
+- Answer a gRPC request to a method its service doesn't have with HTTP 200 and `grpc-status: 12` (`Unimplemented`), as the gRPC spec requires, instead of an HTTP 404. A request to an unknown service still gets the 404, which clients report as `Unimplemented`, so that `RouteGrpc` leaves other paths to other routes.
+- Ignore the case and the parameters of a content type in the default `Codec::check_content_type`. A generated server with several codecs took a request with `application/json; charset=utf-8` or `application/grpc+json; charset=utf-8` for protobuf.
+- Require h2 0.4.21, which remembers more of the streams it has reset. With an older one, a server answering many calls before their end, e.g. to an unknown path or with a wrong `content-type`, closed the connection (`GOAWAY ENHANCE_YOUR_CALM`), failing the other calls on it.
 
 ## Added
 

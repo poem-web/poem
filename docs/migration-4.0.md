@@ -276,6 +276,19 @@ use it.
   `MethodType` before calling the server, so server middlewares see what they
   would see over the network.
 
+### Requests that aren't gRPC
+
+Servers now check that a request is a gRPC one before calling the handler:
+
+- Its `content-type` must be `application/grpc`, with any `+format` or
+  parameters, or one of the codec's `CONTENT_TYPES`, or one its
+  `check_content_type` accepts; otherwise the response is
+  an HTTP 415.
+- Its method must be `POST`; otherwise the response is an HTTP 405.
+
+gRPC clients already do both. Hand-written ones, such as tests building a
+`poem::Request`, may need `.content_type("application/grpc")`.
+
 ## MCP server 0.4
 
 For hand-written protocol integrations:

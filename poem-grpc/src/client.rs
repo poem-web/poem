@@ -183,7 +183,7 @@ impl ClientConfigBuilder {
     /// toward [`http2_max_local_error_reset_streams`](Self::http2_max_local_error_reset_streams).
     /// Raise it when many calls on one client are cancelled at once.
     ///
-    /// Default is the `h2` crate's, currently `50`.
+    /// Default is the `h2` crate's, currently `8192`.
     pub fn http2_max_concurrent_reset_streams(mut self, max: usize) -> Self {
         if let Ok(config) = &mut self.config {
             config.max_concurrent_reset_streams = Some(max);

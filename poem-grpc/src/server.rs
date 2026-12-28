@@ -1,11 +1,11 @@
 use futures_util::StreamExt;
-use http::HeaderValue;
+use http::{HeaderValue, StatusCode, header};
 use poem::{Body, Request, Response};
 
 use crate::{
     Code, CompressionEncoding, Metadata, MethodType, Request as GrpcRequest,
     Response as GrpcResponse, Status, Streaming,
-    codec::Codec,
+    codec::{Codec, check_grpc_content_type},
     compression::get_incoming_encodings,
     encoding::{create_decode_request_body, create_encode_response_body},
     service::{
@@ -50,6 +50,9 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
     where
         S: UnaryService<T::Decode, Response = T::Encode>,
     {
+        if let Some(resp) = reject_request(&self.codec, &request) {
+            return resp;
+        }
         let (parts, body) = request.into_parts();
         let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
         let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
@@ -97,6 +100,9 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
     where
         S: ClientStreamingService<T::Decode, Response = T::Encode>,
     {
+        if let Some(resp) = reject_request(&self.codec, &request) {
+            return resp;
+        }
         let (parts, body) = request.into_parts();
         let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
         let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
@@ -141,6 +147,9 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
     where
         S: ServerStreamingService<T::Decode, Response = T::Encode>,
     {
+        if let Some(resp) = reject_request(&self.codec, &request) {
+            return resp;
+        }
         let (parts, body) = request.into_parts();
         let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
         let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
@@ -190,6 +199,9 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
     where
         S: BidirectionalStreamingService<T::Decode, Response = T::Encode>,
     {
+        if let Some(resp) = reject_request(&self.codec, &request) {
+            return resp;
+        }
         let (parts, body) = request.into_parts();
         let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
         let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
@@ -229,6 +241,35 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
 
         resp
     }
+}
+
+/// A response with only a status, which says `application/grpc` whatever the
+/// codec, since it has no messages.
+pub(crate) fn status_response(http_status: StatusCode, status: &Status) -> Response {
+    let mut resp = Response::builder()
+        .status(http_status)
+        .content_type("application/grpc")
+        .finish();
+    resp.headers_mut().extend(status.to_headers());
+    resp
+}
+
+/// The response to a request that isn't a gRPC one, if it is none.
+///
+/// Its HTTP status isn't 200, so that other HTTP clients don't take it for a
+/// success. The spec asks for the 415; the rest is as in grpc-go.
+fn reject_request<T: Codec>(codec: &T, request: &Request) -> Option<Response> {
+    if request.method() != http::Method::POST {
+        let status = Status::new(Code::Internal)
+            .with_message(format!("invalid method: {}", request.method()));
+        let mut resp = status_response(StatusCode::METHOD_NOT_ALLOWED, &status);
+        resp.headers_mut()
+            .insert(header::ALLOW, HeaderValue::from_static("POST"));
+        return Some(resp);
+    }
+    let message = check_grpc_content_type(codec, request.headers()).err()?;
+    let status = Status::new(Code::InvalidArgument).with_message(message);
+    Some(status_response(StatusCode::UNSUPPORTED_MEDIA_TYPE, &status))
 }
 
 /// Reads the only message of a non-client-streaming request, up to the end of
@@ -427,6 +468,28 @@ mod tests {
                 Ok(None) => return (messages, None),
                 Err(status) => return (messages, Some(status)),
             }
+        }
+    }
+
+    /// The content types of the codec are accepted next to gRPC's.
+    #[cfg(feature = "json-codec")]
+    #[tokio::test]
+    async fn content_type_of_the_codec() {
+        for (content_type, http_status) in [
+            ("application/json", StatusCode::OK),
+            ("application/json; charset=utf-8", StatusCode::OK),
+            ("application/grpc+json", StatusCode::OK),
+            ("text/json", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ] {
+            let req = Request::builder()
+                .method(http::Method::POST)
+                .content_type(content_type)
+                .body(&b"\0\0\0\0\x013"[..]);
+            let codec = crate::codec::JsonCodec::<i32, i32>::default();
+            let resp = GrpcServer::new(codec, None, &[]).unary(Subtract, req).await;
+            assert_eq!(resp.status(), http_status, "{content_type}");
+            let failed = resp.headers().contains_key("grpc-status");
+            assert_eq!(failed, http_status != StatusCode::OK, "{content_type}");
         }
     }
 
