@@ -14,6 +14,31 @@ type BoxedMiddleware =
 ///
 /// Middlewares applied with [`RouteGrpc::middleware`] can read the
 /// [`MethodType`] of the called method from the request extensions.
+///
+/// # Clients that send many small messages
+///
+/// Some clients, such as grpc-go, send every message in a DATA frame of its
+/// own. When too many frames of less than 256 bytes arrive before the service
+/// reads them, `h2` closes the connection with `GOAWAY`
+/// (`too_many_data_frames`), failing all of its calls. How many it accepts
+/// depends on the connection window: about 2,000 very small ones with the
+/// default of 1 MiB, and 16 times as many with 16 MiB. A larger window also
+/// lets each connection buffer that much more unread data.
+///
+/// ```no_run
+/// use poem::{Server, listener::TcpListener};
+/// use poem_grpc::RouteGrpc;
+///
+/// # async fn run() -> std::io::Result<()> {
+/// let route = RouteGrpc::new(); // .add_service(...)
+/// Server::new(TcpListener::bind("0.0.0.0:3000"))
+///     .http2_builder_customize(|builder| {
+///         builder.initial_connection_window_size(16 * 1024 * 1024);
+///     })
+///     .run(route)
+///     .await
+/// # }
+/// ```
 #[derive(Default)]
 pub struct RouteGrpc {
     route: poem::Route,

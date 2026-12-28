@@ -20,6 +20,7 @@ pub mod service;
 pub mod codec;
 pub mod metadata;
 
+mod batch;
 mod compression;
 mod connector;
 mod encoding;
