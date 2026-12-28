@@ -1,7 +1,7 @@
 use std::{io::Error as IoError, sync::Arc};
 
 use bytes::Bytes;
-use futures_util::TryStreamExt;
+use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use hyper_util::{
     client::legacy::{Client, Error as ClientError},
@@ -25,7 +25,7 @@ use crate::{
     compression::get_incoming_encodings,
     connector::HttpsConnector,
     encoding::{
-        RequestError, create_decode_response_body, create_encode_request_body,
+        RequestError, call_guard, create_decode_response_body, create_encode_request_body,
         create_encode_unary_request_body, decode_single_response_message, discard_body,
     },
     transport_error::client_error,
@@ -331,11 +331,13 @@ impl GrpcClient {
             self.send_compressed,
         );
         let request_error = RequestError::default();
+        let (_guard, call_end) = call_guard();
         http_request.set_body(create_encode_request_body(
             codec.encoder(),
             message,
             self.send_compressed,
             request_error.clone(),
+            call_end,
         ));
 
         let res = async {
@@ -421,11 +423,13 @@ impl GrpcClient {
             self.send_compressed,
         );
         let request_error = RequestError::default();
+        let (guard, call_end) = call_guard();
         http_request.set_body(create_encode_request_body(
             codec.encoder(),
             message,
             self.send_compressed,
             request_error.clone(),
+            call_end,
         ));
 
         let res = async {
@@ -452,11 +456,29 @@ impl GrpcClient {
         // The call fails because the request was cut short, not for the error
         // that caused on the way back, also while reading the responses.
         match res {
-            Ok(Response { metadata, message }) => Ok(Response {
+            Ok(Response {
                 metadata,
-                message: Streaming::new(
-                    message.map_err(move |status| request_error.get().unwrap_or(status)),
-                ),
+                mut message,
+            }) => Ok(Response {
+                metadata,
+                message: Streaming::new(async_stream::stream! {
+                    let mut failed = None;
+                    while let Some(res) = message.next().await {
+                        match res {
+                            Ok(message) => yield Ok(message),
+                            Err(status) => {
+                                failed = Some(request_error.get().unwrap_or(status));
+                                break;
+                            }
+                        }
+                    }
+                    // Here, since the caller may keep the stream.
+                    drop(message);
+                    drop(guard);
+                    if let Some(status) = failed {
+                        yield Err(status);
+                    }
+                }),
             }),
             Err(status) => Err(request_error.get().unwrap_or(status)),
         }
@@ -681,7 +703,6 @@ mod tests {
     };
 
     use bytes::{BufMut, BytesMut};
-    use futures_util::StreamExt;
     use http_body_util::StreamBody;
     use hyper::body::{Body as _, Frame};
     use poem::{
@@ -1477,5 +1498,42 @@ mod tests {
         let request = Request::new(TestMsg { value: 1 });
         let err = cli.unary("/no.Such/Unary", codec, request).await;
         assert_eq!(err.unwrap_err().code(), Code::Unimplemented);
+    }
+
+    /// A bidirectional call that fails lets go of the response at once, even if
+    /// the caller keeps the stream.
+    #[tokio::test]
+    async fn failed_bidirectional_call_drops_response() {
+        let dropped = Arc::new(());
+        let body = dropped.clone();
+        let cli = GrpcClient::from_endpoint(poem::endpoint::make_sync(move |_| {
+            let body = body.clone();
+            let frames =
+                futures_util::stream::iter([Bytes::from_static(&[0, 0, 0, 0, 2, 255, 255])])
+                    .chain(futures_util::stream::pending())
+                    .map(move |data| {
+                        let _ = &body;
+                        Ok::<_, IoError>(Frame::data(data))
+                    });
+            HttpResponse::builder()
+                .content_type("application/grpc")
+                .body(Body::from(BodyExt::boxed(StreamBody::new(
+                    sync_wrapper::SyncStream::new(frames),
+                ))))
+        }));
+        let mut responses = cli
+            .bidirectional_streaming(
+                "/test.Test/BidirectionalStreaming",
+                ProstCodec::<TestMsg, TestMsg>::default(),
+                Request::new_streaming(futures_util::stream::pending()),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(Arc::strong_count(&dropped), 3);
+        let status = responses.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(Arc::strong_count(&dropped), 2);
+        assert!(responses.next().await.is_none());
     }
 }

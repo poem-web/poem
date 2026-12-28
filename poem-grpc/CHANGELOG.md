@@ -29,6 +29,7 @@ This changelog also covers `poem-grpc-build` 0.6.0.
 - Keep a `grpc-message` that isn't validly encoded instead of dropping it: raw bytes and invalid escapes are kept, and invalid UTF-8 is replaced with U+FFFD, as the gRPC spec requires.
 - End a server response with an `Internal` status when one of its messages fails to encode. The message used to be skipped and the response ended with an OK status, so a streaming client silently missed it and a unary client reported `missing response message` instead of the encoder's error.
 - Require h2 0.4.21, which remembers more of the streams it has reset. With an older one, a server answering many calls before their end, e.g. to an unknown path, closed the connection (`GOAWAY ENHANCE_YOUR_CALM`), failing the other calls on it.
+- End the request of a client-streaming or bidirectional call when the call ends, by resetting its HTTP/2 stream with `CANCEL`: when a client-streaming call returns, and when the response stream of a bidirectional one ends or is dropped. The client used to go on sending the messages of its input, so the server's handler waited for them, and the stream stayed open, until the input ended. Code that drops the response stream but relies on the rest of the request being sent must keep reading it to its end. A request the server leaves no flow-control window for is only reset once there is some.
 
 ## Added
 

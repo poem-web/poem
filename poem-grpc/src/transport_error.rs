@@ -8,6 +8,18 @@ use h2::Reason;
 
 use crate::{Code, Status};
 
+/// Ends the request of a call that is over for the client, resetting the HTTP/2
+/// stream with `CANCEL`: hyper takes the reason from the source.
+#[derive(Debug, thiserror::Error)]
+#[error("the call has ended")]
+pub(crate) struct CallEnded(#[source] h2::Error);
+
+impl CallEnded {
+    pub(crate) fn new() -> Self {
+        Self(Reason::CANCEL.into())
+    }
+}
+
 /// The status of a call whose response couldn't be read to its end.
 pub(crate) fn response_body_error(err: IoError) -> Status {
     client_error(&err).unwrap_or_else(|| Status::from_std_error(err))
@@ -92,12 +104,13 @@ mod tests {
     use bytes::Bytes;
     use futures_util::StreamExt;
     use h2::{Ping, server::Connection};
+    use http_body_util::BodyExt;
     use poem::listener::{Acceptor, Listener};
     use prost::Message;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::{TcpListener, TcpStream},
-        sync::mpsc,
+        sync::{mpsc, oneshot},
     };
 
     use super::*;
@@ -380,6 +393,185 @@ mod tests {
             first.abort();
             server.abort();
         }
+    }
+
+    /// A client whose server answers its only call with `content_type` and
+    /// `messages`, ending the response if `ok`, and then reads the request.
+    /// How that ends is sent to the receiver: `None` for a clean end.
+    async fn observed_client(
+        content_type: &'static str,
+        messages: Bytes,
+        ok: bool,
+    ) -> (GrpcClient, oneshot::Receiver<Option<Reason>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cli = connect(&listener);
+        let (tx, rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut conn = h2::server::handshake(stream).await.unwrap();
+            let (req, mut respond_to) = conn.accept().await.unwrap().unwrap();
+            let resp = http::Response::builder()
+                .header("content-type", content_type)
+                .body(())
+                .unwrap();
+            let mut stream = respond_to.send_response(resp, false).unwrap();
+            stream.send_data(messages, false).unwrap();
+            if ok {
+                let mut trailers = http::HeaderMap::new();
+                trailers.insert("grpc-status", "0".parse().unwrap());
+                stream.send_trailers(trailers).unwrap();
+            }
+            let mut body = req.into_body();
+            let end = drive(&mut conn, async move {
+                loop {
+                    match body.data().await {
+                        Some(Ok(data)) => {
+                            let _ = body.flow_control().release_capacity(data.len());
+                        }
+                        Some(Err(err)) => return err.reason(),
+                        None => return None,
+                    }
+                }
+            })
+            .await;
+            let _ = tx.send(end.unwrap());
+        });
+        (cli, rx)
+    }
+
+    /// A request whose messages never end: it sends one every 10 ms, or none.
+    fn endless_request(sends: bool) -> Request<Streaming<TestMsg>> {
+        if !sends {
+            return Request::new_streaming(futures_util::stream::pending());
+        }
+        Request::new_streaming(futures_util::stream::repeat(()).then(|()| async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(TestMsg::default())
+        }))
+    }
+
+    async fn assert_cancelled(end: oneshot::Receiver<Option<Reason>>) {
+        let end = tokio::time::timeout(Duration::from_secs(5), end)
+            .await
+            .expect("the request goes on")
+            .unwrap();
+        assert_eq!(end, Some(Reason::CANCEL));
+    }
+
+    /// Once a client-streaming call has returned, the server is told not to
+    /// expect more messages.
+    #[tokio::test]
+    async fn request_ends_with_client_streaming_call() {
+        for sends in [true, false] {
+            for (content_type, messages, ok, code) in [
+                ("text/html", Bytes::new(), false, Code::Unknown),
+                (
+                    "application/grpc",
+                    Bytes::from_static(&[0, 0, 0, 0, 2, 0xff, 0xff]),
+                    false,
+                    Code::Internal,
+                ),
+                // The server doesn't need the other messages.
+                ("application/grpc", MESSAGE, true, Code::Ok),
+            ] {
+                let (cli, end) = observed_client(content_type, messages, ok).await;
+                let codec = ProstCodec::<TestMsg, TestMsg>::default();
+                let res = cli
+                    .client_streaming("/test.Test/ClientStreaming", codec, endless_request(sends))
+                    .await;
+                let res_code = res.map_or_else(|status| status.code(), |_| Code::Ok);
+                assert_eq!(res_code, code);
+                assert_cancelled(end).await;
+            }
+        }
+    }
+
+    /// Once the responses of a bidirectional call have ended or are dropped,
+    /// too.
+    #[tokio::test]
+    async fn request_ends_with_bidirectional_call() {
+        for sends in [true, false] {
+            for (messages, ok, keep) in [
+                // Dropped
+                (MESSAGE, false, false),
+                // Ended, but not dropped
+                (MESSAGE, true, true),
+                // Failed, but not dropped
+                (
+                    Bytes::from_static(&[0, 0, 0, 0, 2, 8, 7, 0, 0, 0, 0, 2, 0xff, 0xff]),
+                    false,
+                    true,
+                ),
+            ] {
+                let (cli, end) = observed_client("application/grpc", messages, ok).await;
+                let codec = ProstCodec::<TestMsg, TestMsg>::default();
+                let mut responses = cli
+                    .bidirectional_streaming(
+                        "/test.Test/BidirectionalStreaming",
+                        codec,
+                        endless_request(sends),
+                    )
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(responses.next().await.unwrap().unwrap().value, 7);
+                if keep {
+                    match responses.next().await {
+                        None => assert!(ok),
+                        Some(res) => assert_eq!(res.unwrap_err().code(), Code::Internal),
+                    }
+                    assert_cancelled(end).await;
+                } else {
+                    drop(responses);
+                    assert_cancelled(end).await;
+                }
+            }
+        }
+    }
+
+    /// A request goes on while its responses are being read.
+    #[tokio::test]
+    async fn request_goes_on_during_call() {
+        let (cli, mut end) = observed_client("application/grpc", MESSAGE, false).await;
+        let codec = ProstCodec::<TestMsg, TestMsg>::default();
+        let request = Request::new_streaming(futures_util::stream::iter(0..20).then(|_| async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            Ok(TestMsg::default())
+        }));
+        let responses = cli
+            .bidirectional_streaming("/test.Test/BidirectionalStreaming", codec, request)
+            .await
+            .unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), &mut end).await;
+        assert_eq!(ended.unwrap().unwrap(), None);
+        drop(responses);
+    }
+
+    /// The handler of an in-process server sees a cancelled call as well.
+    #[tokio::test]
+    async fn request_ends_with_in_process_call() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cli = GrpcClient::from_endpoint(poem::endpoint::make(move |mut req: poem::Request| {
+            let tx = tx.clone();
+            async move {
+                let mut body: crate::client::BoxBody = req.take_body().into();
+                tokio::spawn(async move {
+                    while let Some(frame) = body.frame().await {
+                        if let Err(err) = frame {
+                            let _ = tx.send(request_body_error(err).code());
+                        }
+                    }
+                });
+                poem::Response::builder().content_type("text/html").finish()
+            }
+        }));
+        let codec = ProstCodec::<TestMsg, TestMsg>::default();
+        let res = cli
+            .client_streaming("/test.Test/ClientStreaming", codec, endless_request(false))
+            .await;
+        assert_eq!(res.unwrap_err().code(), Code::Unknown);
+        let code = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await;
+        assert_eq!(code.expect("the request goes on"), Some(Code::Cancelled));
     }
 
     /// Reports what its request stream yields.

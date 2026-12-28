@@ -259,6 +259,18 @@ that never ends its response can't hold it up. `#[tokio::main]` and
 `Runtime::new` enable it; a runtime from `tokio::runtime::Builder` needs
 `enable_all` or `enable_time`, without which the failing call panics.
 
+### Requests end with their call
+
+A client-streaming call that returns, or a bidirectional one whose response
+stream ends or is dropped, now cancels what is left of its request. It used to be
+sent to its end. If the server must get all of it, keep the response stream and
+read it to its end:
+
+```rust
+let mut responses = client.chat(request).await?.into_inner();
+while responses.try_next().await?.is_some() {}
+```
+
 ### Telling streaming calls from unary ones (`MethodType`)
 
 Requests now carry a `poem_grpc::MethodType` (`Unary`, `ClientStreaming`,
