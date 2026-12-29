@@ -84,14 +84,15 @@ mod tests {
     use bytes::{BufMut, Bytes, BytesMut};
     use futures_util::stream::StreamExt;
     use poem::{
-        Body, Endpoint, IntoEndpoint,
-        http::{Method, Version},
+        Body, Endpoint, IntoEndpoint, Server,
+        http::{Method, StatusCode, Version},
+        listener::{Acceptor, Listener, TcpListener},
     };
     use prost::Message;
     use proto::{TestHarnessClient, TestHarnessServer};
 
     use super::*;
-    use crate::{Code, RouteGrpc};
+    use crate::{Code, RouteGrpc, client::GrpcClient, codec::ProstCodec};
 
     fn create_cli() -> TestHarnessClient {
         let server = TestHarnessServer::new(TestHarnessService);
@@ -301,5 +302,201 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.metadata().get("x-method-type"), Some("unary"));
         }
+    }
+
+    fn grpc_route() -> RouteGrpc {
+        RouteGrpc::new().add_service(TestHarnessServer::new(TestHarnessService))
+    }
+
+    /// A request like a client's, but for its method, path and content type.
+    fn raw_request(method: Method, path: &str, content_type: Option<&str>) -> poem::Request {
+        let mut req = poem::Request::builder()
+            .method(method)
+            .version(Version::HTTP_2)
+            .uri_str(path);
+        if let Some(content_type) = content_type {
+            req = req.content_type(content_type);
+        }
+        req.body(data_frame(UnaryRequest { a: 10, b: 20 }))
+    }
+
+    const UNARY: &str = "/test_harness.TestHarness/Unary";
+    const GRPC: Option<&str> = Some("application/grpc");
+
+    #[track_caller]
+    fn assert_rejected(resp: &poem::Response, http_status: StatusCode, code: &str, message: &str) {
+        assert_eq!(resp.status(), http_status);
+        assert_eq!(resp.content_type(), GRPC);
+        assert_eq!(resp.header("grpc-status"), Some(code));
+        assert_eq!(resp.header("grpc-message"), Some(message));
+    }
+
+    /// Calling a method a service doesn't have is a gRPC response, not an HTTP
+    /// 404.
+    #[tokio::test]
+    async fn unknown_method() {
+        const REFLECTION: &str = "/grpc.reflection.v1.ServerReflection/Nope";
+
+        let route = || grpc_route().with_reflection(crate::Reflection::new());
+        for (name, route) in [
+            ("plain", route().into_endpoint()),
+            (
+                "with a middleware",
+                route()
+                    .middleware(poem::middleware::AddData::new(1))
+                    .into_endpoint(),
+            ),
+            ("nested", poem::Route::new().nest("/", route())),
+        ] {
+            for content_type in ["application/grpc", "application/grpc+proto"] {
+                for path in ["/test_harness.TestHarness/Nope", REFLECTION] {
+                    println!("{name} {content_type} {path}");
+                    let req = raw_request(Method::POST, path, Some(content_type));
+                    let resp = route.call(req).await.unwrap();
+                    let message = format!("unknown%20method%20{path}");
+                    assert_rejected(&resp, StatusCode::OK, "12", &message);
+                }
+            }
+
+            // Not a gRPC request, or not a path of the services: a 404 as from
+            // any other route.
+            for (path, content_type) in [
+                ("/test_harness.TestHarness/Nope", None),
+                (REFLECTION, None),
+                ("/no.Such/Unary", GRPC),
+                ("/nope", None),
+            ] {
+                let req = raw_request(Method::POST, path, content_type);
+                let err = route.call(req).await.unwrap_err();
+                assert!(err.is::<poem::error::NotFoundError>(), "{path}");
+            }
+
+            let req = raw_request(Method::POST, UNARY, GRPC);
+            let resp = route.call(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            assert_eq!(resp.header("grpc-status"), None);
+        }
+    }
+
+    /// `Reflection::build` is mounted at the root, but only answers for its
+    /// services: any other path is still not found.
+    #[tokio::test]
+    async fn unknown_method_with_reflection_at_root() {
+        let route = grpc_route()
+            .add_service(crate::Reflection::new().build())
+            .into_endpoint();
+        for path in [
+            "/grpc.reflection.v1.ServerReflection/Nope",
+            "/grpc.reflection.v1alpha.ServerReflection/Nope",
+            "/test_harness.TestHarness/Nope",
+        ] {
+            let req = raw_request(Method::POST, path, GRPC);
+            let resp = route.call(req).await.unwrap();
+            let message = format!("unknown%20method%20{path}");
+            assert_rejected(&resp, StatusCode::OK, "12", &message);
+        }
+        for path in ["/no.Such/Unary", "/nope"] {
+            let req = raw_request(Method::POST, path, GRPC);
+            let err = route.call(req).await.unwrap_err();
+            assert!(err.is::<poem::error::NotFoundError>(), "{path}");
+        }
+    }
+
+    /// A request that isn't gRPC is rejected with an HTTP status other
+    /// clients understand too.
+    #[tokio::test]
+    async fn request_content_type() {
+        let route = grpc_route().into_endpoint();
+        for method in [
+            "Unary",
+            "ClientStreaming",
+            "ServerStreaming",
+            "BidirectionalStreaming",
+        ] {
+            let path = format!("/test_harness.TestHarness/{method}");
+            for (content_type, message) in [
+                (Some("text/html"), "invalid%20content-type:%20text/html"),
+                (
+                    Some("application/json"),
+                    "invalid%20content-type:%20application/json",
+                ),
+                (
+                    Some("application/grpc-web"),
+                    "invalid%20content-type:%20application/grpc-web",
+                ),
+                (None, "missing%20content-type"),
+            ] {
+                let req = raw_request(Method::POST, &path, content_type);
+                let resp = route.call(req).await.unwrap();
+                assert_rejected(&resp, StatusCode::UNSUPPORTED_MEDIA_TYPE, "3", message);
+            }
+            for content_type in [
+                "application/grpc",
+                "application/grpc+proto",
+                "application/grpc+foo",
+                "application/grpc;charset=utf-8",
+                "Application/gRPC",
+            ] {
+                let req = raw_request(Method::POST, &path, Some(content_type));
+                let resp = route.call(req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK, "{content_type}");
+            }
+        }
+    }
+
+    /// gRPC only uses POST.
+    #[tokio::test]
+    async fn request_method() {
+        let route = grpc_route().into_endpoint();
+        for method in [Method::GET, Method::PUT, Method::OPTIONS] {
+            let message = format!("invalid%20method:%20{method}");
+            let req = raw_request(method, UNARY, GRPC);
+            let resp = route.call(req).await.unwrap();
+            assert_rejected(&resp, StatusCode::METHOD_NOT_ALLOWED, "13", &message);
+            assert_eq!(resp.header("allow"), Some("POST"));
+        }
+    }
+
+    /// Over a real connection. An unknown service is `Unimplemented` too, which
+    /// clients take a 404 for.
+    #[tokio::test]
+    async fn unknown_method_or_service_over_http2() {
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = acceptor.local_addr()[0]
+            .as_socket_addr()
+            .unwrap()
+            .to_string();
+        tokio::spawn(Server::new_with_acceptor(acceptor).run(grpc_route()));
+        let cli = GrpcClient::new(
+            crate::ClientConfig::builder()
+                .uri(format!("http://{addr}"))
+                .build()
+                .unwrap(),
+        );
+        let codec = ProstCodec::<UnaryRequest, ValueResponse>::default;
+        for (path, message) in [
+            (
+                "/test_harness.TestHarness/Nope",
+                "unknown method /test_harness.TestHarness/Nope",
+            ),
+            ("/no.Such/Unary", "invalid http status code: 404"),
+        ] {
+            let req = Request::new(UnaryRequest { a: 10, b: 20 });
+            let status = cli.unary(path, codec(), req).await.unwrap_err();
+            assert_eq!(status.code(), Code::Unimplemented);
+            assert_eq!(status.message(), Some(message));
+        }
+        let req = Request::new(UnaryRequest { a: 10, b: 20 });
+        assert_eq!(
+            cli.unary(UNARY, codec(), req)
+                .await
+                .unwrap()
+                .into_inner()
+                .value,
+            30
+        );
     }
 }
