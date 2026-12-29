@@ -228,6 +228,49 @@ when choosing the request content type. Review custom codec/content-type matchin
 old/new JSON-codec clients and servers. `application/json` remains accepted.
 The Protobuf codec retains its existing content types.
 
+### Error codes of failed calls
+
+Errors below gRPC used to fail a client call with `Code::Internal`. They now
+have the codes of the gRPC spec, so review code that matches on `Internal`, such
+as retries:
+
+| Error | Code |
+| --- | --- |
+| The server can't be reached, or the connection breaks or is closed during the call | `Unavailable` |
+| The server resets the stream with `REFUSED_STREAM` | `Unavailable` |
+| ... with `CANCEL` | `Cancelled` |
+| ... with `ENHANCE_YOUR_CALM` | `ResourceExhausted` |
+| ... with `INADEQUATE_SECURITY` | `PermissionDenied` |
+| ... with any other reason | `Internal` |
+| HTTP status 401, without `grpc-status` | `Unauthenticated` |
+| HTTP status 403 | `PermissionDenied` |
+| HTTP status 404 | `Unimplemented` |
+| HTTP status 429, 502, 503 or 504 | `Unavailable` |
+| HTTP status 400 | `Internal` |
+| Any other HTTP status but 200 | `Unknown` |
+| HTTP status 200, but not a gRPC `content-type` | `Unknown` |
+| Missing or invalid `grpc-status` | `Unknown` |
+
+On the server, a handler reading its request stream now gets `Cancelled` when
+the client resets the stream or disconnects.
+
+A failing client call now uses the timer of the Tokio runtime, so that a server
+that never ends its response can't hold it up. `#[tokio::main]` and
+`Runtime::new` enable it; a runtime from `tokio::runtime::Builder` needs
+`enable_all` or `enable_time`, without which the failing call panics.
+
+### Requests end with their call
+
+A client-streaming call that returns, or a bidirectional one whose response
+stream ends or is dropped, now cancels what is left of its request. It used to be
+sent to its end. If the server must get all of it, keep the response stream and
+read it to its end:
+
+```rust
+let mut responses = client.chat(request).await?.into_inner();
+while responses.try_next().await?.is_some() {}
+```
+
 ### Telling streaming calls from unary ones (`MethodType`)
 
 Requests now carry a `poem_grpc::MethodType` (`Unary`, `ClientStreaming`,
