@@ -228,6 +228,18 @@ when choosing the request content type. Review custom codec/content-type matchin
 old/new JSON-codec clients and servers. `application/json` remains accepted.
 The Protobuf codec retains its existing content types.
 
+### Call deadlines (`grpc-timeout`)
+
+Servers now honor the `grpc-timeout` header of a request: when it expires, the
+handler or the response stream it returned is dropped, and the call fails with
+`DeadlineExceeded`. Spawn work that must be finished regardless. Forwarding the
+metadata of a request to a `poem-grpc` client call forwards its timeout as well.
+
+This uses the timer of the Tokio runtime. `#[tokio::main]` and `Runtime::new`
+enable it; a runtime from `tokio::runtime::Builder` needs `enable_all` or
+`enable_time`, without which every call with a `grpc-timeout` panics, on the
+server and on the client.
+
 ### Telling streaming calls from unary ones (`MethodType`)
 
 Requests now carry a `poem_grpc::MethodType` (`Unary`, `ClientStreaming`,
@@ -275,6 +287,22 @@ use it.
 - **In-process clients.** `XxxClient::from_endpoint` removes the client's
   `MethodType` before calling the server, so server middlewares see what they
   would see over the network.
+
+### Compression
+
+Compression now follows the gRPC spec, which changes who gets compressed
+messages:
+
+- **Responses are only compressed for clients that accept the encoding.** A
+  client says so with `set_accept_compressed`; without it, it gets plain
+  responses from a server using `send_compressed`. Clients on `poem-grpc` 0.5
+  get compressed ones only if they compress their requests with the same
+  encoding.
+- **`CompressionEncoding::DEFLATE` is the zlib format.** It used to be a raw
+  deflate stream, so 0.5 and 0.6 can't exchange `deflate` messages. Upgrade both
+  sides together, or use another encoding meanwhile.
+- **A client reports an encoding it doesn't accept as `Internal`** instead of
+  `Unimplemented`.
 
 ## MCP server 0.4
 

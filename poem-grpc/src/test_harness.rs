@@ -69,6 +69,9 @@ impl TestHarness for TestHarnessService {
         if let Some(value) = req.metadata().get("mydata") {
             resp.metadata_mut().insert("mydata", value);
         }
+        if let Some(value) = req.metadata().get("grpc-timeout") {
+            resp.metadata_mut().insert("x-timeout", value);
+        }
         if let Some(method_type) = req.extensions().get::<crate::MethodType>() {
             resp.metadata_mut()
                 .insert("x-method-type", method_type.as_str());
@@ -301,5 +304,266 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.metadata().get("x-method-type"), Some("unary"));
         }
+    }
+
+    fn create_cli_with(server: TestHarnessServer<TestHarnessService>) -> TestHarnessClient {
+        TestHarnessClient::from_endpoint(RouteGrpc::new().add_service(server))
+    }
+
+    fn assert_resource_exhausted<T>(res: Result<T, Status>, message: &str) {
+        let status = res.err().expect("the call succeeded");
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(status.message(), Some(message));
+    }
+
+    fn values(values: &[i32]) -> Request<Streaming<ValueRequest>> {
+        let values: Vec<_> = values
+            .iter()
+            .map(|value| Ok(ValueRequest { value: *value }))
+            .collect();
+        Request::new_streaming(futures_util::stream::iter(values))
+    }
+
+    // `ValueRequest { value: 5 }` and `ValueResponse { value: 5 }` encode to 2
+    // bytes, `UnaryRequest { a: 10, b: 20 }` to 4.
+
+    /// A generated server limits the request messages of every kind of
+    /// method.
+    #[tokio::test]
+    async fn server_max_decoding_message_size() {
+        let server = || TestHarnessServer::new(TestHarnessService);
+        let request = || Request::new(UnaryRequest { a: 10, b: 20 });
+
+        let cli = create_cli_with(server().max_decoding_message_size(4));
+        assert_eq!(cli.unary(request()).await.unwrap().into_inner().value, 30);
+
+        let cli = create_cli_with(server().max_decoding_message_size(2));
+        let resp = cli.client_streaming(values(&[5, 6])).await.unwrap();
+        assert_eq!(resp.into_inner().value, 11);
+        let message = "received message larger than max (4 vs. 2)";
+        assert_resource_exhausted(cli.unary(request()).await, message);
+        assert_resource_exhausted(cli.unary_metadata(request()).await, message);
+
+        let cli = create_cli_with(server().max_decoding_message_size(1));
+        let message = "received message larger than max (2 vs. 1)";
+        assert_resource_exhausted(cli.client_streaming(values(&[5])).await, message);
+        assert_resource_exhausted(
+            cli.server_streaming(Request::new(ValueRequest { value: 5 }))
+                .await,
+            message,
+        );
+        let mut responses = cli
+            .bidirectional_streaming(values(&[5]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_resource_exhausted(responses.try_next().await, message);
+    }
+
+    /// A generated server limits the response messages of every kind of
+    /// method.
+    #[tokio::test]
+    async fn server_max_encoding_message_size() {
+        let server = || TestHarnessServer::new(TestHarnessService);
+        let request = || Request::new(UnaryRequest { a: 10, b: 20 });
+
+        let cli = create_cli_with(server().max_encoding_message_size(2));
+        assert_eq!(cli.unary(request()).await.unwrap().into_inner().value, 30);
+
+        let cli = create_cli_with(server().max_encoding_message_size(1));
+        let message = "trying to send message larger than max (2 vs. 1)";
+        assert_resource_exhausted(cli.unary(request()).await, message);
+        assert_resource_exhausted(cli.client_streaming(values(&[5])).await, message);
+        let mut responses = cli
+            .server_streaming(Request::new(ValueRequest { value: 5 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_resource_exhausted(responses.try_next().await, message);
+        let mut responses = cli
+            .bidirectional_streaming(values(&[5]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_resource_exhausted(responses.try_next().await, message);
+    }
+
+    /// A generated client limits the messages it sends and receives.
+    #[tokio::test]
+    async fn client_message_size_limits() {
+        let request = || Request::new(UnaryRequest { a: 10, b: 20 });
+
+        let mut cli = create_cli();
+        cli.set_max_decoding_message_size(2);
+        cli.set_max_encoding_message_size(4);
+        assert_eq!(cli.unary(request()).await.unwrap().into_inner().value, 30);
+
+        cli.set_max_decoding_message_size(1);
+        let message = "received message larger than max (2 vs. 1)";
+        assert_resource_exhausted(cli.unary(request()).await, message);
+        assert_resource_exhausted(cli.client_streaming(values(&[5])).await, message);
+        let mut responses = cli
+            .server_streaming(Request::new(ValueRequest { value: 5 }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_resource_exhausted(responses.try_next().await, message);
+
+        let mut cli = create_cli();
+        cli.set_max_encoding_message_size(3);
+        assert_resource_exhausted(
+            cli.unary(request()).await,
+            "trying to send message larger than max (4 vs. 3)",
+        );
+        cli.set_max_encoding_message_size(1);
+        let message = "trying to send message larger than max (2 vs. 1)";
+        assert_resource_exhausted(cli.client_streaming(values(&[5])).await, message);
+        assert_resource_exhausted(
+            cli.server_streaming(Request::new(ValueRequest { value: 5 }))
+                .await,
+            message,
+        );
+        let mut responses = cli
+            .bidirectional_streaming(values(&[5]))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_resource_exhausted(responses.try_next().await, message);
+    }
+
+    /// Calls of every kind between a generated client and server that both
+    /// send and accept `encoding`, whose responses are then compressed too.
+    #[cfg(any(
+        feature = "gzip",
+        feature = "deflate",
+        feature = "brotli",
+        feature = "zstd"
+    ))]
+    async fn compressed_calls(encoding: crate::CompressionEncoding) {
+        let server = TestHarnessServer::new(TestHarnessService)
+            .send_compressed(encoding)
+            .accept_compressed([encoding]);
+        let mut cli = create_cli_with(server);
+        cli.set_send_compressed(encoding);
+        cli.set_accept_compressed([encoding]);
+
+        let resp = cli
+            .unary(Request::new(UnaryRequest { a: 10, b: 20 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.metadata().get("grpc-encoding"),
+            Some(encoding.as_str())
+        );
+        assert_eq!(resp.into_inner().value, 30);
+
+        let resp = cli.client_streaming(values(&[1, 2, 3])).await.unwrap();
+        assert_eq!(
+            resp.metadata().get("grpc-encoding"),
+            Some(encoding.as_str())
+        );
+        assert_eq!(resp.into_inner().value, 6);
+
+        let resp = cli
+            .server_streaming(Request::new(ValueRequest { value: 2 }))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.metadata().get("grpc-encoding"),
+            Some(encoding.as_str())
+        );
+        let responses: Vec<_> = resp.into_inner().try_collect().await.unwrap();
+        assert_eq!(responses.len(), 3);
+
+        let resp = cli
+            .bidirectional_streaming(values(&[1, 2, 3]))
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.metadata().get("grpc-encoding"),
+            Some(encoding.as_str())
+        );
+        let responses: Vec<_> = resp.into_inner().try_collect().await.unwrap();
+        assert_eq!(responses.last().unwrap().value, 6);
+    }
+
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn gzip_calls() {
+        compressed_calls(crate::CompressionEncoding::GZIP).await;
+    }
+
+    #[cfg(feature = "deflate")]
+    #[tokio::test]
+    async fn deflate_calls() {
+        compressed_calls(crate::CompressionEncoding::DEFLATE).await;
+    }
+
+    #[cfg(feature = "brotli")]
+    #[tokio::test]
+    async fn brotli_calls() {
+        compressed_calls(crate::CompressionEncoding::BROTLI).await;
+    }
+
+    #[cfg(feature = "zstd")]
+    #[tokio::test]
+    async fn zstd_calls() {
+        compressed_calls(crate::CompressionEncoding::ZSTD).await;
+    }
+
+    /// A generated server configured to compress doesn't for a client that
+    /// doesn't accept the encoding, which would fail to read the response.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn response_not_compressed_for_other_clients() {
+        use crate::CompressionEncoding;
+
+        let server =
+            TestHarnessServer::new(TestHarnessService).send_compressed(CompressionEncoding::GZIP);
+        let cli = create_cli_with(server);
+        let resp = cli
+            .unary(Request::new(UnaryRequest { a: 10, b: 20 }))
+            .await
+            .unwrap();
+        assert_eq!(resp.metadata().get("grpc-encoding"), None);
+        assert_eq!(resp.into_inner().value, 30);
+    }
+
+    /// Nor for a client that compresses its requests with that encoding but
+    /// wasn't set to accept it.
+    #[cfg(feature = "gzip")]
+    #[tokio::test]
+    async fn response_not_compressed_for_send_only_client() {
+        use crate::CompressionEncoding;
+
+        let server = TestHarnessServer::new(TestHarnessService)
+            .send_compressed(CompressionEncoding::GZIP)
+            .accept_compressed([CompressionEncoding::GZIP]);
+        let mut cli = create_cli_with(server);
+        cli.set_send_compressed(CompressionEncoding::GZIP);
+        let resp = cli
+            .unary(Request::new(UnaryRequest { a: 10, b: 20 }))
+            .await
+            .unwrap();
+        assert_eq!(resp.metadata().get("grpc-encoding"), None);
+        assert_eq!(resp.into_inner().value, 30);
+    }
+
+    /// A timeout set on a request of a generated client reaches the handler
+    /// as `grpc-timeout` metadata, and expires on a server that is too slow.
+    #[tokio::test(start_paused = true)]
+    async fn request_timeout() {
+        let cli = create_cli();
+        let mut request = Request::new(UnaryRequest { a: 10, b: 20 });
+        request.set_timeout(Duration::from_secs(5));
+        let resp = cli.unary_metadata(request).await.unwrap();
+        assert_eq!(resp.metadata().get("x-timeout"), Some("5000000u"));
+        assert_eq!(resp.into_inner().value, 30);
+
+        // Summing a client stream that never ends.
+        let mut request = Request::new_streaming(futures_util::stream::pending());
+        request.set_timeout(Duration::from_secs(5));
+        let status = cli.client_streaming(request).await.unwrap_err();
+        assert_eq!(status.code(), Code::DeadlineExceeded);
     }
 }

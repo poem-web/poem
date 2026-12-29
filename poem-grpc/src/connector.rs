@@ -1,19 +1,33 @@
 use std::{
+    future::Future,
     io::{Error as IoError, Result as IoResult},
-    pin::Pin,
-    sync::Arc,
+    pin::{Pin, pin},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
+    time::Duration,
 };
 
-use futures_util::{FutureExt, future::BoxFuture};
+use futures_util::{
+    FutureExt,
+    future::{BoxFuture, select},
+};
 use http::{Uri, uri::Scheme};
-use hyper::rt::{Read, ReadBufCursor, Write};
+use hyper::{
+    body::Incoming,
+    rt::{Read, ReadBufCursor, Write},
+};
 use hyper_util::{
-    client::legacy::connect::{Connected, Connection},
+    client::legacy::{
+        Client, Error as ClientError, ResponseFuture,
+        connect::{CaptureConnection, Connect, Connected, Connection, capture_connection},
+    },
     rt::TokioIo,
 };
 use rustls::{ClientConfig, RootCertStore};
-use tokio::net::TcpStream;
+use tokio::{net::TcpStream, runtime::Handle};
 use tokio_rustls::{TlsConnector, client::TlsStream};
 use tower_service::Service;
 
@@ -103,6 +117,101 @@ impl Service<Uri> for HttpsConnector {
 
     fn call(&mut self, uri: Uri) -> Self::Future {
         do_connect(uri, self.tls_config.clone()).boxed()
+    }
+}
+
+/// How long opening a connection goes on without the call that started it, as
+/// long as gRPC lets one take at least (`MIN_CONNECT_TIMEOUT` in
+/// <https://github.com/grpc/grpc/blob/master/doc/connection-backoff.md>).
+const MAX_CONNECT_TIME: Duration = Duration::from_secs(20);
+
+tokio::task_local! {
+    /// Set once the request being polled opens a connection.
+    static CONNECTS: Arc<AtomicBool>;
+}
+
+/// Tells the request sent with [`send_request`] that it opens a connection.
+#[derive(Clone)]
+pub(crate) struct TrackedConnector<C>(pub(crate) C);
+
+impl<C: Service<Uri>> Service<Uri> for TrackedConnector<C> {
+    type Response = C::Response;
+    type Error = C::Error;
+    type Future = C::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let _ = CONNECTS.try_with(|connects| connects.store(true, Ordering::Relaxed));
+        self.0.call(uri)
+    }
+}
+
+/// Sends `request` with `client`, whose connector is a [`TrackedConnector`].
+///
+/// All the calls that need a connection wait for the first of them to open it,
+/// and fail if that one is dropped, e.g. because its deadline has passed. So
+/// this goes on in the background until the connection is open.
+pub(crate) fn send_request<C, B>(
+    client: &Client<TrackedConnector<C>, B>,
+    mut request: hyper::Request<B>,
+) -> SendRequest
+where
+    TrackedConnector<C>: Connect + Clone + Send + Sync + 'static,
+    B: hyper::body::Body + Send + Unpin + 'static,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let connection = capture_connection(&mut request);
+    SendRequest {
+        response: Some(client.request(request)),
+        connection,
+        connects: Default::default(),
+    }
+}
+
+pub(crate) struct SendRequest {
+    /// `None` once it is ready.
+    response: Option<ResponseFuture>,
+    /// The connection `response` uses, once it has one.
+    connection: CaptureConnection,
+    connects: Arc<AtomicBool>,
+}
+
+impl Future for SendRequest {
+    type Output = Result<hyper::Response<Incoming>, ClientError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = &mut *self;
+        let response = this.response.as_mut().expect("polled after completion");
+        let res = CONNECTS.sync_scope(this.connects.clone(), || response.poll_unpin(cx));
+        if res.is_ready() {
+            this.response = None;
+        }
+        res
+    }
+}
+
+impl Drop for SendRequest {
+    fn drop(&mut self) {
+        let Some(response) = self.response.take() else {
+            return;
+        };
+        if !self.connects.load(Ordering::Relaxed) || self.connection.connection_metadata().is_some()
+        {
+            return;
+        }
+        let mut connection = self.connection.clone();
+        if let Ok(runtime) = Handle::try_current() {
+            runtime.spawn(tokio::time::timeout(MAX_CONNECT_TIME, async move {
+                // Ends as soon as the request has a connection, which resets
+                // its stream.
+                let connected = pin!(connection.wait_for_connection_metadata());
+                select(response, connected).await;
+            }));
+        }
     }
 }
 

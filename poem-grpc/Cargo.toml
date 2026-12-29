@@ -17,7 +17,7 @@ categories = ["network-programming", "asynchronous"]
 default = []
 json-codec = ["serde", "serde_json"]
 gzip = ["async-compression/gzip"]
-deflate = ["async-compression/deflate"]
+deflate = ["async-compression/zlib"]
 brotli = ["async-compression/brotli"]
 zstd = ["async-compression/zstd"]
 example_generated = []
@@ -27,7 +27,7 @@ poem = { workspace = true, default-features = true }
 
 futures-util.workspace = true
 async-stream = "0.3.6"
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "net"] }
+tokio = { workspace = true, features = ["io-util", "rt", "sync", "net", "time"] }
 itoa = "1.0.18"
 percent-encoding = "2.3.2"
 bytes.workspace = true
@@ -41,6 +41,9 @@ rustls = { workspace = true }
 thiserror.workspace = true
 fastrand = "2.5.0"
 http.workspace = true
+# Not used, only for its version: before 0.4.21, a server rejecting many calls
+# at once before their end closes the connection.
+h2 = "0.4.21"
 hyper = { version = "1.11.1", features = ["http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }
 http-body-util = "0.1.5"
@@ -49,6 +52,9 @@ tower-service = "0.3.3"
 webpki-roots = "1.0.9"
 async-compression = { version = "0.4.50", optional = true, features = ["tokio"] }
 sync_wrapper = { version = "1.0.2", features = ["futures"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 
 [build-dependencies]
 poem-grpc-build.workspace = true
