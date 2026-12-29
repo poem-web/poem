@@ -276,6 +276,22 @@ use it.
   `MethodType` before calling the server, so server middlewares see what they
   would see over the network.
 
+### Compression
+
+Compression now follows the gRPC spec, which changes who gets compressed
+messages:
+
+- **Responses are only compressed for clients that accept the encoding.** A
+  client says so with `set_accept_compressed`; without it, it gets plain
+  responses from a server using `send_compressed`. Clients on `poem-grpc` 0.5
+  get compressed ones only if they compress their requests with the same
+  encoding.
+- **`CompressionEncoding::DEFLATE` is the zlib format.** It used to be a raw
+  deflate stream, so 0.5 and 0.6 can't exchange `deflate` messages. Upgrade both
+  sides together, or use another encoding meanwhile.
+- **A client reports an encoding it doesn't accept as `Internal`** instead of
+  `Unimplemented`.
+
 ## MCP server 0.4
 
 For hand-written protocol integrations:

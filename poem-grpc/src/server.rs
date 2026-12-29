@@ -6,7 +6,7 @@ use crate::{
     Code, CompressionEncoding, Metadata, MethodType, Request as GrpcRequest,
     Response as GrpcResponse, Status, Streaming,
     codec::Codec,
-    compression::get_incoming_encodings,
+    compression::{accept_encoding_header, get_request_encoding, select_response_encoding},
     encoding::{create_decode_request_body, create_encode_response_body},
     service::{
         BidirectionalStreamingService, ClientStreamingService, ServerStreamingService, UnaryService,
@@ -46,14 +46,37 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
         }
     }
 
+    /// Creates a response telling the client which encodings its requests
+    /// can use, which the gRPC spec requires of one rejecting a request for
+    /// its encoding.
+    fn create_response(&self) -> Response {
+        let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
+        resp.headers_mut().insert(
+            "grpc-accept-encoding",
+            accept_encoding_header(self.accept_compressed),
+        );
+        resp
+    }
+
+    /// Returns the encoding of the request's messages, and keeps the
+    /// configured encoding for the response's only if the client accepts it.
+    fn negotiate_encodings(
+        &mut self,
+        headers: &http::HeaderMap,
+    ) -> Result<Option<CompressionEncoding>, Status> {
+        let incoming_encoding = get_request_encoding(headers, self.accept_compressed)?;
+        self.send_compressed =
+            select_response_encoding(headers, self.send_compressed, incoming_encoding);
+        Ok(incoming_encoding)
+    }
+
     pub async fn unary<S>(mut self, service: S, request: Request) -> Response
     where
         S: UnaryService<T::Decode, Response = T::Encode>,
     {
         let (parts, body) = request.into_parts();
-        let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
-        let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
-        {
+        let mut resp = self.create_response();
+        let incoming_encoding = match self.negotiate_encodings(&parts.headers) {
             Ok(incoming_encoding) => incoming_encoding,
             Err(status) => {
                 resp.headers_mut().extend(status.to_headers());
@@ -85,7 +108,13 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
                     Streaming::new(futures_util::stream::once(async move { Ok(message) })),
                     self.send_compressed,
                 );
-                update_http_response(&mut resp, metadata, body, self.send_compressed);
+                update_http_response(
+                    &mut resp,
+                    metadata,
+                    body,
+                    self.send_compressed,
+                    self.accept_compressed,
+                );
             }
             Err(status) => resp.headers_mut().extend(status.to_headers()),
         }
@@ -98,9 +127,8 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
         S: ClientStreamingService<T::Decode, Response = T::Encode>,
     {
         let (parts, body) = request.into_parts();
-        let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
-        let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
-        {
+        let mut resp = self.create_response();
+        let incoming_encoding = match self.negotiate_encodings(&parts.headers) {
             Ok(incoming_encoding) => incoming_encoding,
             Err(status) => {
                 resp.headers_mut().extend(status.to_headers());
@@ -127,7 +155,13 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
                     Streaming::new(futures_util::stream::once(async move { Ok(message) })),
                     self.send_compressed,
                 );
-                update_http_response(&mut resp, metadata, body, self.send_compressed);
+                update_http_response(
+                    &mut resp,
+                    metadata,
+                    body,
+                    self.send_compressed,
+                    self.accept_compressed,
+                );
             }
             Err(status) => {
                 resp.headers_mut().extend(status.to_headers());
@@ -142,9 +176,8 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
         S: ServerStreamingService<T::Decode, Response = T::Encode>,
     {
         let (parts, body) = request.into_parts();
-        let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
-        let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
-        {
+        let mut resp = self.create_response();
+        let incoming_encoding = match self.negotiate_encodings(&parts.headers) {
             Ok(incoming_encoding) => incoming_encoding,
             Err(status) => {
                 resp.headers_mut().extend(status.to_headers());
@@ -176,7 +209,13 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
                     message,
                     self.send_compressed,
                 );
-                update_http_response(&mut resp, metadata, body, self.send_compressed);
+                update_http_response(
+                    &mut resp,
+                    metadata,
+                    body,
+                    self.send_compressed,
+                    self.accept_compressed,
+                );
             }
             Err(status) => {
                 resp.headers_mut().extend(status.to_headers());
@@ -191,9 +230,8 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
         S: BidirectionalStreamingService<T::Decode, Response = T::Encode>,
     {
         let (parts, body) = request.into_parts();
-        let mut resp = Response::default().set_content_type(T::CONTENT_TYPES[0]);
-        let incoming_encoding = match get_incoming_encodings(&parts.headers, self.accept_compressed)
-        {
+        let mut resp = self.create_response();
+        let incoming_encoding = match self.negotiate_encodings(&parts.headers) {
             Ok(incoming_encoding) => incoming_encoding,
             Err(status) => {
                 resp.headers_mut().extend(status.to_headers());
@@ -220,7 +258,13 @@ impl<'a, T: Codec> GrpcServer<'a, T> {
                     message,
                     self.send_compressed,
                 );
-                update_http_response(&mut resp, metadata, body, self.send_compressed);
+                update_http_response(
+                    &mut resp,
+                    metadata,
+                    body,
+                    self.send_compressed,
+                    self.accept_compressed,
+                );
             }
             Err(status) => {
                 resp.headers_mut().extend(status.to_headers());
@@ -254,8 +298,18 @@ fn update_http_response(
     metadata: Metadata,
     body: Body,
     send_compressed: Option<CompressionEncoding>,
+    accept_compressed: &[CompressionEncoding],
 ) {
-    resp.headers_mut().extend(metadata.headers);
+    // The handler's metadata may have the format of another server's response,
+    // when it forwards that.
+    let mut headers = metadata.headers;
+    headers.remove(http::header::CONTENT_TYPE);
+    resp.headers_mut().extend(headers);
+    resp.headers_mut().remove("grpc-encoding");
+    resp.headers_mut().insert(
+        "grpc-accept-encoding",
+        accept_encoding_header(accept_compressed),
+    );
     if let Some(send_compressed) = send_compressed {
         resp.headers_mut().insert(
             "grpc-encoding",
@@ -263,4 +317,497 @@ fn update_http_response(
         );
     }
     resp.set_body(body);
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{Error as IoError, Result as IoResult},
+        sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use bytes::{Buf, BufMut, BytesMut};
+    use futures_util::TryStreamExt;
+    use poem::{
+        Server,
+        listener::{Acceptor, Listener, TcpListener},
+    };
+
+    use super::*;
+    use crate::{
+        ClientConfig,
+        client::GrpcClient,
+        codec::{Decoder, Encoder},
+    };
+
+    /// Encodes an `i32` as 4 big-endian bytes, and fails on a negative one.
+    #[derive(Default)]
+    struct I32Codec;
+
+    impl Codec for I32Codec {
+        const CONTENT_TYPES: &'static [&'static str] = &["application/grpc"];
+
+        type Encode = i32;
+        type Decode = i32;
+        type Encoder = I32Codec;
+        type Decoder = I32Codec;
+
+        fn encoder(&mut self) -> Self::Encoder {
+            I32Codec
+        }
+
+        fn decoder(&mut self) -> Self::Decoder {
+            I32Codec
+        }
+    }
+
+    impl Encoder for I32Codec {
+        type Item = i32;
+
+        fn encode(&mut self, message: i32, buf: &mut BytesMut) -> IoResult<()> {
+            if message < 0 {
+                return Err(IoError::other("negative"));
+            }
+            buf.put_i32(message);
+            Ok(())
+        }
+    }
+
+    impl Decoder for I32Codec {
+        type Item = i32;
+
+        fn decode(&mut self, mut buf: &[u8]) -> IoResult<i32> {
+            Ok(buf.get_i32())
+        }
+    }
+
+    /// Responds to a unary call with `10 - request`, which fails to encode
+    /// for a request above 10.
+    struct Subtract;
+
+    impl UnaryService<i32> for Subtract {
+        type Response = i32;
+
+        async fn call(&self, request: GrpcRequest<i32>) -> Result<GrpcResponse<i32>, Status> {
+            Ok(GrpcResponse::new(10 - request.into_inner()))
+        }
+    }
+
+    /// Responds to a server-streaming call with `items`, then sets `drained`
+    /// once its response stream was polled to its end.
+    #[derive(Clone)]
+    struct Items {
+        items: Vec<Result<i32, Status>>,
+        drained: Arc<AtomicBool>,
+    }
+
+    impl ServerStreamingService<i32> for Items {
+        type Response = i32;
+
+        async fn call(
+            &self,
+            _request: GrpcRequest<i32>,
+        ) -> Result<GrpcResponse<Streaming<i32>>, Status> {
+            let drained = self.drained.clone();
+            let end = futures_util::stream::poll_fn(move |_| {
+                drained.store(true, Ordering::SeqCst);
+                std::task::Poll::Ready(None)
+            });
+            Ok(GrpcResponse::new_streaming(
+                futures_util::stream::iter(self.items.clone()).chain(end),
+            ))
+        }
+    }
+
+    /// Serves `Subtract` at `/unary` and `items` at `/stream` over HTTP/2, and
+    /// returns a client for it and the flag set when `items` was read to its
+    /// end.
+    async fn serve(items: Vec<Result<i32, Status>>) -> (GrpcClient, Arc<AtomicBool>) {
+        let drained = Arc::new(AtomicBool::new(false));
+        let items = Items {
+            items,
+            drained: drained.clone(),
+        };
+        let app = poem::Route::new()
+            .at(
+                "/unary",
+                poem::endpoint::make(|req| async move {
+                    GrpcServer::new(I32Codec, None, &[])
+                        .unary(Subtract, req)
+                        .await
+                }),
+            )
+            .at(
+                "/stream",
+                poem::endpoint::make(move |req| {
+                    let items = items.clone();
+                    async move {
+                        GrpcServer::new(I32Codec, None, &[])
+                            .server_streaming(items, req)
+                            .await
+                    }
+                }),
+            );
+        let acceptor = TcpListener::bind("127.0.0.1:0")
+            .into_acceptor()
+            .await
+            .unwrap();
+        let addr = *acceptor.local_addr()[0].as_socket_addr().unwrap();
+        tokio::spawn(Server::new_with_acceptor(acceptor).run(app));
+        let cli = GrpcClient::new(
+            ClientConfig::builder()
+                .uri(format!("http://{addr}"))
+                .build()
+                .unwrap(),
+        );
+        (cli, drained)
+    }
+
+    /// Calls `/stream` and returns the messages received before the stream's
+    /// end, and the status it ended with, if not OK.
+    async fn stream(cli: &GrpcClient) -> (Vec<i32>, Option<Status>) {
+        let mut stream = cli
+            .server_streaming("/stream", I32Codec, GrpcRequest::new(0))
+            .await
+            .unwrap()
+            .into_inner();
+        let mut messages = vec![];
+        loop {
+            match stream.try_next().await {
+                Ok(Some(message)) => messages.push(message),
+                Ok(None) => return (messages, None),
+                Err(status) => return (messages, Some(status)),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn responses_without_errors() {
+        let (cli, drained) = serve(vec![Ok(1), Ok(2)]).await;
+        let resp = cli.unary("/unary", I32Codec, GrpcRequest::new(3)).await;
+        assert_eq!(resp.unwrap().into_inner(), 7);
+        let (messages, status) = stream(&cli).await;
+        assert_eq!(messages, [1, 2]);
+        assert!(status.is_none());
+        assert!(drained.load(Ordering::SeqCst));
+    }
+
+    /// A unary response that fails to encode fails the call with that error,
+    /// instead of ending without a message and with an OK status.
+    #[tokio::test]
+    async fn unary_response_fails_to_encode() {
+        let (cli, _) = serve(vec![]).await;
+        let status = cli
+            .unary("/unary", I32Codec, GrpcRequest::new(11))
+            .await
+            .unwrap_err();
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), Some("negative"));
+    }
+
+    /// A streamed message that fails to encode ends the response with that
+    /// error, instead of being left out of an otherwise successful response.
+    #[tokio::test]
+    async fn streamed_response_fails_to_encode() {
+        let (cli, drained) = serve(vec![Ok(1), Ok(-1), Ok(2)]).await;
+        let (messages, status) = stream(&cli).await;
+        assert_eq!(messages, [1]);
+        let status = status.expect("the response ended with an OK status");
+        assert_eq!(status.code(), Code::Internal);
+        assert_eq!(status.message(), Some("negative"));
+        assert!(!drained.load(Ordering::SeqCst));
+    }
+
+    /// An error from the handler's response stream reaches the client as the
+    /// status of the response, after the messages before it. (This held
+    /// before the encoder stopped at the error itself, since hyper sends
+    /// nothing after the first trailers.)
+    #[tokio::test]
+    async fn streamed_response_error() {
+        let error = Status::new(Code::NotFound).with_message("gone");
+        let (cli, _) = serve(vec![Ok(1), Err(error), Ok(2)]).await;
+        let (messages, status) = stream(&cli).await;
+        assert_eq!(messages, [1]);
+        let status = status.unwrap();
+        assert_eq!(status.code(), Code::NotFound);
+        assert_eq!(status.message(), Some("gone"));
+    }
+    #[cfg(feature = "gzip")]
+    mod compression {
+        use bytes::Bytes;
+        use http::HeaderMap;
+        use http_body_util::BodyExt;
+
+        use super::*;
+        use crate::client::BoxBody;
+
+        const GZIP: CompressionEncoding = CompressionEncoding::GZIP;
+
+        /// A response's headers, data and trailers.
+        struct RawResponse {
+            headers: HeaderMap,
+            data: Vec<u8>,
+            trailers: HeaderMap,
+        }
+
+        impl RawResponse {
+            /// The `grpc-status`, from the trailers or a Trailers-Only
+            /// response's headers.
+            fn status(&self) -> &str {
+                self.trailers
+                    .get("grpc-status")
+                    .or_else(|| self.headers.get("grpc-status"))
+                    .expect("grpc-status")
+                    .to_str()
+                    .unwrap()
+            }
+
+            fn header(&self, name: &str) -> Option<&str> {
+                self.headers.get(name).map(|value| value.to_str().unwrap())
+            }
+        }
+
+        /// Calls `Subtract` on a server sending `send` and accepting `accept`
+        /// with a request of these `headers` and `body`.
+        async fn call(
+            send: Option<CompressionEncoding>,
+            accept: &[CompressionEncoding],
+            headers: &[(&str, &str)],
+            body: impl Into<Bytes>,
+        ) -> RawResponse {
+            let mut req = Request::builder()
+                .method(http::Method::POST)
+                .content_type("application/grpc");
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            let resp = GrpcServer::new(I32Codec, send, accept)
+                .unary(Subtract, req.body(body.into()))
+                .await;
+            let (parts, body) = resp.into_parts();
+            let mut body: BoxBody = body.into();
+            let mut data = vec![];
+            let mut trailers = HeaderMap::new();
+            while let Some(frame) = body.frame().await {
+                match frame.unwrap().into_data() {
+                    Ok(bytes) => data.extend(bytes),
+                    Err(frame) => trailers = frame.into_trailers().unwrap(),
+                }
+            }
+            RawResponse {
+                headers: parts.headers,
+                data,
+                trailers,
+            }
+        }
+
+        /// The request message `3`, uncompressed.
+        const THREE: [u8; 9] = [0, 0, 0, 0, 4, 0, 0, 0, 3];
+
+        /// The request message `3`, compressed with `encoding`.
+        async fn compressed_three(encoding: CompressionEncoding) -> Vec<u8> {
+            let data = encoding.encode(&3i32.to_be_bytes()).await.unwrap();
+            let mut message = vec![1];
+            message.extend((data.len() as u32).to_be_bytes());
+            message.extend(data);
+            message
+        }
+
+        /// Checks that `resp` carries the message `7`, compressed or not.
+        async fn assert_seven(resp: &RawResponse, compressed: bool) {
+            assert_eq!(resp.status(), "0");
+            if compressed {
+                assert_eq!(resp.header("grpc-encoding"), Some("gzip"));
+                assert_eq!(resp.data[0], 1);
+                let data = GZIP.decode(&resp.data[5..]).await.unwrap();
+                assert_eq!(data, 7i32.to_be_bytes());
+            } else {
+                assert_eq!(resp.header("grpc-encoding"), None);
+                assert_eq!(resp.data, [0, 0, 0, 0, 4, 0, 0, 0, 7]);
+            }
+        }
+
+        /// The server compresses a response only for a client that accepts
+        /// the encoding: one listing it in `grpc-accept-encoding`, or using
+        /// it for the request.
+        #[tokio::test]
+        async fn response_encoding_follows_client() {
+            let resp = call(Some(GZIP), &[], &[], &THREE[..]).await;
+            assert_seven(&resp, false).await;
+
+            for accepted in ["gzip", "identity,gzip", "identity, deflate , gzip", "GZIP"] {
+                let headers = [("grpc-accept-encoding", accepted)];
+                let resp = call(Some(GZIP), &[], &headers, &THREE[..]).await;
+                assert_seven(&resp, accepted != "GZIP").await;
+            }
+
+            for accepted in ["", "identity", "deflate, br", "gzipped", "x-gzip"] {
+                let headers = [("grpc-accept-encoding", accepted)];
+                let resp = call(Some(GZIP), &[], &headers, &THREE[..]).await;
+                assert_seven(&resp, false).await;
+            }
+
+            // Listed in a second header.
+            let headers = [
+                ("grpc-accept-encoding", "identity"),
+                ("grpc-accept-encoding", "gzip"),
+            ];
+            let resp = call(Some(GZIP), &[], &headers, &THREE[..]).await;
+            assert_seven(&resp, true).await;
+
+            // Used for the request, by a client that doesn't say what it
+            // accepts.
+            let headers = [("grpc-encoding", "gzip")];
+            let body = compressed_three(GZIP).await;
+            let resp = call(Some(GZIP), &[GZIP], &headers, body.clone()).await;
+            assert_seven(&resp, true).await;
+
+            // Used for the request, but not accepted.
+            let headers = [
+                ("grpc-encoding", "gzip"),
+                ("grpc-accept-encoding", "identity"),
+            ];
+            let resp = call(Some(GZIP), &[GZIP], &headers, body).await;
+            assert_seven(&resp, false).await;
+
+            // A server not configured to compress doesn't.
+            let headers = [("grpc-accept-encoding", "gzip")];
+            let resp = call(None, &[GZIP], &headers, &THREE[..]).await;
+            assert_seven(&resp, false).await;
+        }
+
+        /// A request in an encoding the server doesn't accept fails with
+        /// `Unimplemented` and a `grpc-accept-encoding` header listing the
+        /// ones it does.
+        #[tokio::test]
+        async fn unsupported_request_encoding() {
+            let body = compressed_three(GZIP).await;
+
+            let resp = call(None, &[], &[("grpc-encoding", "gzip")], body.clone()).await;
+            assert_eq!(resp.status(), "12");
+            assert_eq!(resp.header("grpc-accept-encoding"), Some("identity"));
+            assert!(resp.data.is_empty());
+
+            let resp = call(None, &[GZIP], &[("grpc-encoding", "snappy")], body).await;
+            assert_eq!(resp.status(), "12");
+            assert_eq!(resp.header("grpc-accept-encoding"), Some("identity, gzip"));
+        }
+
+        /// `identity` is the name of no compression.
+        #[tokio::test]
+        async fn identity_request_encoding() {
+            let resp = call(None, &[], &[("grpc-encoding", "identity")], &THREE[..]).await;
+            assert_seven(&resp, false).await;
+        }
+
+        /// A server tells every client the encodings it accepts.
+        #[tokio::test]
+        async fn accepted_encodings_are_advertised() {
+            let resp = call(None, &[GZIP], &[], &THREE[..]).await;
+            assert_seven(&resp, false).await;
+            assert_eq!(resp.header("grpc-accept-encoding"), Some("identity, gzip"));
+
+            let resp = call(None, &[], &[], &THREE[..]).await;
+            assert_eq!(resp.header("grpc-accept-encoding"), Some("identity"));
+        }
+
+        /// Forwards the metadata of another server's response.
+        struct Forward;
+
+        impl UnaryService<i32> for Forward {
+            type Response = i32;
+
+            async fn call(&self, request: GrpcRequest<i32>) -> Result<GrpcResponse<i32>, Status> {
+                let mut resp = GrpcResponse::new(request.into_inner());
+                resp.metadata_mut().insert("grpc-accept-encoding", "snappy");
+                resp.metadata_mut().append("grpc-accept-encoding", "lz4");
+                resp.metadata_mut().insert("grpc-encoding", "gzip");
+                resp.metadata_mut()
+                    .insert("content-type", "application/json");
+                resp.metadata_mut().insert("x-upstream", "1");
+                Ok(resp)
+            }
+        }
+
+        /// The encodings a server advertises are its own, whatever the
+        /// handler's response metadata says.
+        #[tokio::test]
+        async fn advertised_encodings_are_the_servers() {
+            let req = Request::builder()
+                .method(http::Method::POST)
+                .content_type("application/grpc")
+                .body(&THREE[..]);
+            let resp = GrpcServer::new(I32Codec, None, &[GZIP])
+                .unary(Forward, req)
+                .await;
+            let values: Vec<_> = resp
+                .headers()
+                .get_all("grpc-accept-encoding")
+                .iter()
+                .collect();
+            assert_eq!(values, ["identity, gzip"]);
+            assert_eq!(resp.headers()["x-upstream"], "1");
+        }
+
+        /// So are the encoding and the content type of the response: a
+        /// forwarded response isn't compressed for being so before.
+        #[tokio::test]
+        async fn response_format_is_the_servers() {
+            for (send, accepted, encoding) in [
+                (None, "gzip", None),
+                (Some(GZIP), "identity", None),
+                (Some(GZIP), "gzip", Some("gzip")),
+            ] {
+                let req = Request::builder()
+                    .method(http::Method::POST)
+                    .content_type("application/grpc")
+                    .header("grpc-accept-encoding", accepted)
+                    .body(&THREE[..]);
+                let resp = GrpcServer::new(I32Codec, send, &[])
+                    .unary(Forward, req)
+                    .await;
+                assert_eq!(resp.header("grpc-encoding"), encoding);
+                assert_eq!(resp.content_type(), Some("application/grpc"));
+                let data = resp.into_body().into_vec().await.unwrap();
+                assert_eq!(data[0], encoding.is_some() as u8);
+            }
+        }
+
+        /// A message with the Compressed-Flag set in a request without a
+        /// `grpc-encoding` fails with `Internal`.
+        #[tokio::test]
+        async fn compressed_flag_without_encoding() {
+            let body = compressed_three(GZIP).await;
+            for headers in [&[][..], &[("grpc-encoding", "identity")][..]] {
+                let resp = call(None, &[GZIP], headers, body.clone()).await;
+                assert_eq!(resp.status(), "13");
+            }
+        }
+
+        /// The Compressed-Flag is either 0 or 1.
+        #[tokio::test]
+        async fn invalid_compressed_flag() {
+            for headers in [&[][..], &[("grpc-encoding", "gzip")][..]] {
+                for flag in [2, 0xff] {
+                    let mut body = THREE;
+                    body[0] = flag;
+                    let resp = call(None, &[GZIP], headers, body.to_vec()).await;
+                    assert_eq!(resp.status(), "13");
+                    let message = format!("invalid%20compressed%20flag:%20{flag}");
+                    assert_eq!(resp.header("grpc-message"), Some(message.as_str()));
+                }
+            }
+        }
+
+        /// An uncompressed message in a request with a `grpc-encoding` is
+        /// read as it is.
+        #[tokio::test]
+        async fn uncompressed_message_with_encoding() {
+            let resp = call(None, &[GZIP], &[("grpc-encoding", "gzip")], &THREE[..]).await;
+            assert_seven(&resp, false).await;
+        }
+    }
 }
