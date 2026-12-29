@@ -27,7 +27,13 @@ poem = { workspace = true, default-features = true }
 
 futures-util.workspace = true
 async-stream = "0.3.6"
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "net"] }
+tokio = { workspace = true, features = [
+    "io-util",
+    "rt",
+    "sync",
+    "net",
+    "time",
+] }
 itoa = "1.0.18"
 percent-encoding = "2.3.2"
 bytes.workspace = true
@@ -41,7 +47,12 @@ rustls = { workspace = true }
 thiserror.workspace = true
 fastrand = "2.5.0"
 http.workspace = true
-hyper = { version = "1.11.1", features = ["http1", "http2"] }
+# To look into hyper's errors: must be the version hyper depends on. Before
+# 0.4.21, a server rejecting many calls at once before their end closes the
+# connection.
+h2 = "0.4.21"
+# Before 1.13.1, a request reset with NO_ERROR looks complete.
+hyper = { version = "1.13.1", features = ["http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["client-legacy", "tokio"] }
 http-body-util = "0.1.5"
 tokio-rustls.workspace = true
