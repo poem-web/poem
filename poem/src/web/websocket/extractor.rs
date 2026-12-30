@@ -4,6 +4,8 @@ use futures_util::{FutureExt, future::BoxFuture};
 use headers::HeaderMapExt;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
+#[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+use super::yawc_backend::Yawc;
 use super::{WebSocketStream, utils::sign};
 use crate::{
     Body, FromRequest, IntoResponse, OnUpgrade, Request, RequestBody, Response, Result,
@@ -25,6 +27,10 @@ pub struct WebSocket {
     protocols: Option<Box<[Cow<'static, str>]>>,
     sec_websocket_protocol: Option<HeaderValue>,
     config: Option<WebSocketConfig>,
+    #[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+    yawc: Option<Yawc>,
+    #[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+    extensions: Vec<HeaderValue>,
 }
 
 impl WebSocket {
@@ -64,6 +70,15 @@ impl WebSocket {
             protocols: None,
             sec_websocket_protocol,
             config: None,
+            #[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+            yawc: None,
+            #[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+            extensions: req
+                .headers()
+                .get_all(header::SEC_WEBSOCKET_EXTENSIONS)
+                .iter()
+                .cloned()
+                .collect(),
         })
     }
 }
@@ -119,6 +134,34 @@ impl WebSocket {
         }
     }
 
+    /// Use yawc for this connection without compression.
+    ///
+    /// The frame limit applies to both wire and decoded payloads. A single
+    /// frame must also fit the message limit. Fragmented messages share one
+    /// decoded message limit. Both limits are inclusive.
+    ///
+    /// Poem keeps tungstenite if the configuration accepts unmasked frames
+    /// or sets a finite maximum write buffer. Only tungstenite supports
+    /// these settings.
+    #[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn yawc(mut self) -> Self {
+        self.yawc = Some(Yawc::Plain);
+        self
+    }
+
+    /// Use [yawc](Self::yawc) and negotiate permessage-deflate.
+    ///
+    /// Without a compatible offer the connection stays uncompressed.
+    /// Both peers reset the compression dictionary after each message.
+    /// Avoid compression when a message mixes secrets with untrusted input.
+    #[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+    #[must_use]
+    pub fn yawc_with_compression(mut self) -> Self {
+        self.yawc = Some(Yawc::Deflate);
+        self
+    }
+
     /// Finalize upgrading the connection and call the provided `callback` with
     /// the stream.
     ///
@@ -155,6 +198,58 @@ where
     F: FnOnce(WebSocketStream) -> Fut + Send + Sync + 'static,
     Fut: Future + Send + 'static,
 {
+    fn upgrade(self) -> Response {
+        #[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+        if let Some(yawc) = self.websocket.yawc {
+            let config = self.websocket.config.unwrap_or_default();
+            if !config.accept_unmasked_frames && config.max_write_buffer_size == usize::MAX {
+                let Ok((response, upgrade)) = yawc.upgrade(
+                    self.websocket.key,
+                    self.websocket.extensions,
+                    self.websocket.on_upgrade,
+                    config,
+                ) else {
+                    return StatusCode::BAD_REQUEST.into();
+                };
+                tokio::spawn(async move {
+                    if let Ok(socket) = upgrade.await {
+                        (self.callback)(WebSocketStream::from_yawc(socket, config)).await;
+                    }
+                });
+                let mut resp = Response::from(response.status());
+                *resp.headers_mut() = response.into_parts().0.headers;
+                return resp;
+            }
+        }
+
+        let resp = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header(
+                header::SEC_WEBSOCKET_ACCEPT,
+                sign(self.websocket.key.as_bytes()),
+            )
+            .body(Body::empty());
+
+        tokio::spawn(async move {
+            let upgraded = match self.websocket.on_upgrade.await {
+                Ok(upgraded) => upgraded,
+                Err(_) => return,
+            };
+
+            let stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
+                upgraded,
+                Role::Server,
+                self.websocket.config,
+            )
+            .await;
+            (self.callback)(WebSocketStream::new(stream)).await;
+        });
+
+        resp
+    }
+
     /// Create an owned dynamically typed WebSocketUpgraded
     pub fn boxed(self) -> BoxWebSocketUpgraded {
         WebSocketUpgraded {
@@ -184,39 +279,12 @@ where
                     .find(|req_p| protocols.iter().any(|p| p == req_p))
             });
 
-        let mut builder = Response::builder()
-            .status(StatusCode::SWITCHING_PROTOCOLS)
-            .header(header::CONNECTION, "upgrade")
-            .header(header::UPGRADE, "websocket")
-            .header(
-                header::SEC_WEBSOCKET_ACCEPT,
-                sign(self.websocket.key.as_bytes()),
-            );
-
+        let protocol = protocol.and_then(|name| HeaderValue::from_str(name).ok());
+        let mut resp = self.upgrade();
         if let Some(protocol) = protocol {
-            builder = builder.header(
-                header::SEC_WEBSOCKET_PROTOCOL,
-                HeaderValue::from_str(protocol).unwrap(),
-            );
+            resp.headers_mut()
+                .insert(header::SEC_WEBSOCKET_PROTOCOL, protocol);
         }
-
-        let resp = builder.body(Body::empty());
-
-        tokio::spawn(async move {
-            let upgraded = match self.websocket.on_upgrade.await {
-                Ok(upgraded) => upgraded,
-                Err(_) => return,
-            };
-
-            let stream = tokio_tungstenite::WebSocketStream::from_raw_socket(
-                upgraded,
-                Role::Server,
-                self.websocket.config,
-            )
-            .await;
-            (self.callback)(WebSocketStream::new(stream)).await;
-        });
-
         resp
     }
 }

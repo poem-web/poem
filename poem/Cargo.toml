@@ -29,6 +29,7 @@ server = [
     "hyper-util/tokio",
 ]
 websocket = ["tokio/rt", "tokio-tungstenite", "base64"]
+websocket-yawc = ["websocket", "dep:yawc"]
 multipart = ["multer"]
 rustls = ["server", "tokio-rustls"]
 native-tls = ["server", "tokio-native-tls"]
@@ -177,6 +178,9 @@ uuid = { version = "1.26.1", optional = true, default-features = false, features
     "v4",
 ] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+yawc = { version = "0.6", default-features = false, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 # Addr::Unix is available even without the server feature.
 tokio = { workspace = true, features = ["net"] }
@@ -188,3 +192,8 @@ tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 [package.metadata.docs.rs]
 all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
+
+[[bench]]
+name = "websocket"
+harness = false
+required-features = ["server", "websocket-yawc"]
