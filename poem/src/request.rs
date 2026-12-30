@@ -495,7 +495,7 @@ impl Request {
 pin_project_lite::pin_project! {
     /// A future for a possible HTTP upgrade.
     pub struct OnUpgrade {
-        #[pin] fut: hyper::upgrade::OnUpgrade,
+        #[pin] pub(crate) fut: hyper::upgrade::OnUpgrade,
     }
 }
 

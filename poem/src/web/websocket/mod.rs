@@ -1,5 +1,9 @@
 //! Websocket extractor and response.
 //!
+//! Poem uses tungstenite by default. On native targets the `websocket-yawc`
+//! feature lets each handler select `ws.yawc()` or negotiate permessage-deflate
+//! with `ws.yawc_with_compression()` before calling `on_upgrade`.
+//!
 //! # Example
 //!
 //! ```
@@ -25,6 +29,8 @@ mod extractor;
 mod message;
 mod stream;
 mod utils;
+#[cfg(all(feature = "websocket-yawc", not(target_arch = "wasm32")))]
+mod yawc_backend;
 
 pub use extractor::{BoxWebSocketUpgraded, WebSocket, WebSocketUpgraded};
 pub use message::{CloseCode, Message};
@@ -101,14 +107,13 @@ mod tests {
         async fn index(ws: WebSocket) -> impl IntoResponse {
             ws.on_upgrade(|mut stream| async move {
                 while let Some(Ok(msg)) = stream.next().await {
-                    if let Message::Text(text) = msg {
-                        if stream
+                    if let Message::Text(text) = msg
+                        && stream
                             .send(Message::Text(text.to_uppercase()))
                             .await
                             .is_err()
-                        {
-                            break;
-                        }
+                    {
+                        break;
                     }
                 }
             })

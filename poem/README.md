@@ -68,6 +68,7 @@ which are disabled by default:
 | tempfile      | Support for [`tempfile`](https://crates.io/crates/tempfile)                               |
 | tower-compat  | Adapters for `tower::Layer` and `tower::Service`.                                         |
 | websocket     | Support for WebSocket                                                                     |
+| websocket-yawc | Enable `ws.yawc()` or `ws.yawc_with_compression()` before `on_upgrade` on native targets. |
 | anyhow        | Integrate with [`anyhow`](https://crates.io/crates/anyhow) crate.                         |
 | eyre06        | Integrate with version 0.6.x of the [`eyre`](https://crates.io/crates/eyre) crate.        |
 | i18n          | Support for internationalization                                                          |
