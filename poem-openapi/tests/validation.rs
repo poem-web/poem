@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap, HashSet},
     fmt::{self, Display, Formatter},
+    hash::{BuildHasherDefault, DefaultHasher},
     num::NonZero,
     ops::Range,
 };
@@ -296,6 +297,84 @@ fn test_min_items() {
 }
 
 #[test]
+fn test_set_item_bounds() {
+    #[derive(Object, Debug)]
+    struct Sets {
+        #[oai(validator(min_items = 2, max_items = 3))]
+        names: HashSet<String>,
+        #[oai(validator(min_items = 1, max_items = 2))]
+        ids: BTreeSet<i32>,
+    }
+
+    let sets = Sets::parse_from_json(Some(json!({
+        "names": ["a", "a", "b"],
+        "ids": [2, 1, 2],
+    })))
+    .unwrap();
+    assert_eq!(sets.names.len(), 2);
+    assert_eq!(sets.ids, BTreeSet::from([1, 2]));
+
+    for (input, field, reason) in [
+        (
+            json!({"names": ["a", "a"], "ids": [1]}),
+            "names",
+            "minItems(2)",
+        ),
+        (
+            json!({"names": ["a", "b", "c", "d"], "ids": [1]}),
+            "names",
+            "maxItems(3)",
+        ),
+        (
+            json!({"names": ["a", "b"], "ids": []}),
+            "ids",
+            "minItems(1)",
+        ),
+        (
+            json!({"names": ["a", "b"], "ids": [1, 2, 3]}),
+            "ids",
+            "maxItems(2)",
+        ),
+    ] {
+        assert_eq!(
+            Sets::parse_from_json(Some(input))
+                .unwrap_err()
+                .into_message(),
+            format!("failed to parse \"Sets\": field `{field}` verification failed. {reason}")
+        );
+    }
+
+    let mut registry = Registry::default();
+    Sets::register(&mut registry);
+    let schema = &registry.schemas["Sets"];
+    for (name, min, max) in [("names", 2, 3), ("ids", 1, 2)] {
+        let (_, field) = schema
+            .properties
+            .iter()
+            .find(|(key, _)| *key == name)
+            .unwrap();
+        let field = field.unwrap_inline();
+        assert_eq!(field.ty, "array");
+        assert_eq!(field.min_items, Some(min));
+        assert_eq!(field.max_items, Some(max));
+    }
+}
+
+#[test]
+fn test_item_bounds_count_stored_elements() {
+    let min = validation::MinItems::new(2);
+    let max = validation::MaxItems::new(2);
+    let values = [None, Some(1)];
+    let set: HashSet<_, BuildHasherDefault<DefaultHasher>> = values.into_iter().collect();
+    assert!(min.check(&set));
+    assert!(max.check(&set));
+    assert!(min.check(&values));
+    assert!(max.check(&values.as_slice()));
+    assert!(min.check(&Box::from(values.as_slice())));
+    assert!(!max.check(&[1, 2, 3]));
+}
+
+#[test]
 fn test_unique_items() {
     #[derive(Object, Debug, Eq, PartialEq)]
     struct A {
@@ -319,6 +398,32 @@ fn test_unique_items() {
     let mut schema = MetaSchema::new("string");
     validation::UniqueItems.update_meta(&mut schema);
     assert_eq!(schema.unique_items, Some(true));
+}
+
+#[tokio::test]
+async fn test_query_set_item_bounds() {
+    struct Api;
+
+    #[OpenApi]
+    impl Api {
+        #[oai(path = "/", method = "get")]
+        async fn tags(
+            &self,
+            #[oai(name = "tag", validator(min_items = 2, max_items = 2))] _tags: Query<
+                HashSet<String>,
+            >,
+        ) {
+        }
+    }
+
+    let cli = TestClient::new(OpenApiService::new(Api, "tags", "1.0"));
+    let resp = cli.get("/?tag=a&tag=a").send().await;
+    resp.assert_status(StatusCode::BAD_REQUEST);
+    resp.assert_text("failed to parse parameter `tag`: verification failed. minItems(2)")
+        .await;
+
+    let resp = cli.get("/?tag=a&tag=b&tag=a").send().await;
+    resp.assert_status_is_ok();
 }
 
 #[tokio::test]

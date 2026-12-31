@@ -1,5 +1,6 @@
 use std::fmt::Display;
 
+mod item_count;
 mod max_items;
 mod max_length;
 mod max_properties;
@@ -12,6 +13,7 @@ mod multiple_of;
 mod pattern;
 mod unique_items;
 
+pub use item_count::ItemCount;
 pub use max_items::MaxItems;
 pub use max_length::MaxLength;
 pub use max_properties::MaxProperties;

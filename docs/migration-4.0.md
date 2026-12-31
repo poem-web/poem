@@ -154,6 +154,12 @@ float bounds are rejected by the derive, reject all runtime values when
 constructed directly, and return a serialization error instead of emitting
 invalid `null` numeric bounds. Non-finite input values also fail these validators.
 
+### Collection size validators
+
+`min_items` and `max_items` now support `HashSet`, `BTreeSet` and fixed-size arrays. They count the elements stored after parsing. For example, `["red", "red"]` has two items in a `Vec<String>` and one in a `HashSet<String>`. A minimum of two accepts the vector and rejects the set. Use a vector with `unique_items` when duplicate input should itself be an error.
+
+If a custom raw collection previously relied on `Deref<Target = [T]>` for these two validators, implement `poem_openapi::validation::ItemCount` and return the collection length from `fn item_count(&self) -> usize`. No change is needed for a wrapper whose `Type::RawValueType` is already a supported collection.
+
 ### Generated schemas and registry literals
 
 Discriminator/externally tagged union wrapper component names now use the Rust

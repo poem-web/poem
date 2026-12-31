@@ -1,11 +1,8 @@
-use std::ops::Deref;
-
 use derive_more::Display;
 
 use crate::{
     registry::MetaSchema,
-    types::Type,
-    validation::{Validator, ValidatorMeta},
+    validation::{ItemCount, Validator, ValidatorMeta},
 };
 
 #[derive(Display)]
@@ -21,10 +18,10 @@ impl MinItems {
     }
 }
 
-impl<T: Deref<Target = [E]>, E: Type> Validator<T> for MinItems {
+impl<T: ItemCount> Validator<T> for MinItems {
     #[inline]
     fn check(&self, value: &T) -> bool {
-        value.deref().len() >= self.len
+        value.item_count() >= self.len
     }
 }
 
