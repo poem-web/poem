@@ -10,6 +10,8 @@ This release also covers `poem-openapi-derive` 6.0.0. See the [major-release mig
 
 ## Breaking changes
 
+- Support `min_items` and `max_items` on `HashSet`, `BTreeSet` and fixed-size arrays. Custom slice-like raw collections now implement [`ItemCount`](../docs/migration-4.0.md#collection-size-validators) for these validators. [#917](https://github.com/poem-web/poem/issues/917)
+
 - Preserve exact integer minimum/maximum bounds in schemas, derives and runtime validation. `MetaSchema.minimum`/`maximum` now use `MetaSchemaNumber`; validators require `Copy + Into<MetaSchemaNumber>` rather than `AsPrimitive<f64>`. See [numeric-bound migration guidance](../docs/migration-4.0.md#exact-numeric-bounds). [#910](https://github.com/poem-web/poem/issues/910)
 
 - Upgrade to Poem 4 and require Rust 1.94. Keep runtime and derive dependencies on the same major release. [#1198](https://github.com/poem-web/poem/pull/1198)

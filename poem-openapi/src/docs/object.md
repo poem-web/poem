@@ -43,6 +43,8 @@ Define an OpenAPI object
 | validator.max_properties     | The value of this keyword MUST be a non-negative integer. An object instance is valid against "maxProperties" if its number of properties is less than, or equal to, the value of this keyword.                                                       | usize                                     | Y        |
 | validator.min_properties     | The value of this keyword MUST be a non-negative integer. An object instance is valid against "minProperties" if its number of properties is greater than, or equal to, the value of this keyword.                                                    | usize                                     | Y        |
 
+For `HashSet` and `BTreeSet`, `min_items` and `max_items` count distinct elements after parsing. Use `Vec<T>` with `unique_items` to reject duplicate input.
+
 # Examples
 
 ```rust
