@@ -223,7 +223,7 @@ where
                     break;
                 },
                 res = acceptor.accept() => {
-                    if let Ok((socket, local_addr, remote_addr, scheme)) = res {
+                    if let Ok(( local_addr, remote_addr, establish_fut)) = res {
                         alive_connections.fetch_add(1, Ordering::Release);
 
                         let ep = ep.clone();
@@ -236,10 +236,9 @@ where
 
                         let spawn_fut = AssertUnwindSafe(async move {
                             let serve_connection = serve_connection(ConnectionOptions{
-                                socket,
+                                establish_fut,
                                 local_addr,
                                 remote_addr,
-                                scheme,
                                 ep,
                                 server_graceful_shutdown_token: server_graceful_shutdown_token.clone(),
                                 idle_connection_close_timeout: idle_timeout,
@@ -414,11 +413,10 @@ impl<T> ClosingInactiveConnection<T> {
     }
 }
 
-struct ConnectionOptions<Io> {
-    socket: Io,
+struct ConnectionOptions<EstablishFut> {
+    establish_fut: EstablishFut,
     local_addr: LocalAddr,
     remote_addr: RemoteAddr,
-    scheme: Scheme,
     ep: Arc<dyn DynEndpoint<Output = Response>>,
     server_graceful_shutdown_token: CancellationToken,
     idle_connection_close_timeout: Option<Duration>,
@@ -428,15 +426,15 @@ struct ConnectionOptions<Io> {
     http2_builder_customize: Option<Arc<dyn Http2BuilderCustomize>>,
 }
 
-async fn serve_connection<Io>(opts: ConnectionOptions<Io>)
+async fn serve_connection<Io, EstablishFut>(opts: ConnectionOptions<EstablishFut>)
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
+    EstablishFut: Future<Output = IoResult<(Io, Scheme)>> + Send + 'static,
 {
     let ConnectionOptions {
-        socket,
+        establish_fut,
         local_addr,
         remote_addr,
-        scheme,
         ep,
         server_graceful_shutdown_token,
         idle_connection_close_timeout,
@@ -447,6 +445,27 @@ where
     } = opts;
 
     let connection_shutdown_token = CancellationToken::new();
+
+    let (socket, scheme) = tokio::select! {
+        res = establish_fut => {
+            match res {
+                Ok((socket, scheme)) => {
+                    (socket, scheme)
+                },
+                Err(_) => {
+                    // Connection establishment errors are ignored
+                    return;
+                }
+            }
+        },
+        _ = connection_shutdown_token.cancelled() => {
+            tracing::info!(remote_addr=%remote_addr, "closing connection due to inactivity");
+            return;
+        }
+        _ = server_graceful_shutdown_token.cancelled() => {
+            return;
+        }
+    };
 
     let service = hyper::service::service_fn({
         let remote_addr = remote_addr.clone();
