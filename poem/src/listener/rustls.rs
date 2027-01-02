@@ -438,6 +438,11 @@ where
                     let establish = async move {
                         let (stream, _, mut extensions) = establish_inner.await?;
                         let stream = tls_acceptor.accept(stream).await?;
+                        let peer_certs = stream.get_ref().1.peer_certificates().unwrap_or_default();
+                        let tls_conn_info = TlsConnectionInfo {
+                            peer_certificates: peer_certs.iter().map(|cert| Bytes::copy_from_slice(cert)).collect()
+                        };
+                        extensions.insert(tls_conn_info);
                         Ok((stream, Scheme::HTTPS, extensions))
                     }.boxed();
 

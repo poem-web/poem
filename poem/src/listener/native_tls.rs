@@ -178,6 +178,11 @@ where
                     let establish = async move {
                         let (stream, _, mut extensions) = establish_inner.await?;
                         let stream = tls_acceptor.accept(stream).map_err(|err| IoError::other(err.to_string())).await?;
+                        let tls_conn_info = TlsConnectionInfo {
+                            // TODO: insert peer certs once we support mtls with tokio-native-tls
+                            peer_certificates: Vec::new(),
+                        };
+                        extensions.insert(tls_conn_info);
                         Ok((stream, Scheme::HTTPS, extensions))
                     }.boxed();
 

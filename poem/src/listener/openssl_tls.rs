@@ -229,6 +229,11 @@ where
                         use std::pin::Pin;
                         Pin::new(&mut tls_stream).accept().await.map_err(|err|
                             IoError::other(err.to_string()))?;
+                        let tls_conn_info = TlsConnectionInfo {
+                            // TODO: insert peer certs once we support mtls with openssl
+                            peer_certificates: Vec::new(),
+                        };
+                        extensions.insert(tls_conn_info);
                         Ok((tls_stream, Scheme::HTTPS, extensions))
                     }.boxed();
 
