@@ -4,7 +4,8 @@ use std::{
     time::{Duration, UNIX_EPOCH},
 };
 
-use http::uri::Scheme;
+use futures_util::{FutureExt, future::BoxFuture};
+use http::{Extensions, uri::Scheme};
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256,
 };
@@ -22,7 +23,7 @@ use x509_parser::prelude::{FromDer, X509Certificate};
 
 use crate::{
     listener::{
-        Acceptor, HandshakeStream, Listener,
+        Acceptor, Listener,
         acme::{
             AutoCert, ChallengeType, Http01TokensMap,
             client::AcmeClient,
@@ -212,16 +213,26 @@ pub struct AutoCertAcceptor<T> {
 }
 
 impl<T: Acceptor> Acceptor for AutoCertAcceptor<T> {
-    type Io = HandshakeStream<TlsStream<T::Io>>;
+    type Io = TlsStream<T::Io>;
+    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.inner.local_addr()
     }
 
-    async fn accept(&mut self) -> IoResult<(Self::Io, LocalAddr, RemoteAddr, Scheme)> {
-        let (stream, local_addr, remote_addr, _) = self.inner.accept().await?;
-        let stream = HandshakeStream::new(self.acceptor.accept(stream));
-        Ok((stream, local_addr, remote_addr, Scheme::HTTPS))
+    async fn accept(&mut self) -> IoResult<(LocalAddr, RemoteAddr, Self::EstablishFut)> {
+        let (local_addr, remote_addr, establish_inner) = self.inner.accept().await?;
+
+        let acceptor = self.acceptor.clone();
+
+        let establish = async move {
+            let (stream, _, extensions) = establish_inner.await?;
+            let stream = acceptor.accept(stream).await?;
+            Ok((stream, Scheme::HTTPS, extensions))
+        }
+        .boxed();
+
+        Ok((local_addr, remote_addr, establish))
     }
 }
 

@@ -4,10 +4,11 @@ use std::{
 };
 
 use futures_util::{
-    Stream, StreamExt,
+    FutureExt, Stream, StreamExt,
+    future::BoxFuture,
     stream::{BoxStream, Chain, Pending},
 };
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use openssl::{
     pkey::PKey,
     ssl::{Ssl, SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod, SslRef},
@@ -18,8 +19,8 @@ use tokio_openssl::SslStream;
 use tokio_util::either::Either;
 
 use crate::{
-    listener::{Acceptor, HandshakeStream, IntoTlsConfigStream, Listener},
-    web::{LocalAddr, RemoteAddr},
+    listener::{Acceptor, IntoTlsConfigStream, Listener},
+    web::{LocalAddr, RemoteAddr, TlsConnectionInfo},
 };
 
 /// Openssl configuration contains certificate's chain and private key.
@@ -185,13 +186,14 @@ where
     S: Stream<Item = OpensslTlsConfig> + Send + Unpin + 'static,
     T: Acceptor,
 {
-    type Io = HandshakeStream<SslStream<T::Io>>;
+    type Io = SslStream<T::Io>;
+    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.inner.local_addr()
     }
 
-    async fn accept(&mut self) -> IoResult<(Self::Io, LocalAddr, RemoteAddr, Scheme)> {
+    async fn accept(&mut self) -> IoResult<(LocalAddr, RemoteAddr, Self::EstablishFut)> {
         loop {
             tokio::select! {
                 res = self.config_stream.next() => {
@@ -212,12 +214,14 @@ where
                     }
                 }
                 res = self.inner.accept() => {
-                    let (stream, local_addr, remote_addr, _) = res?;
+                    let (local_addr, remote_addr, establish_inner) = res?;
                     let tls_acceptor = match &self.current_tls_acceptor {
                         Some(tls_acceptor) => tls_acceptor.clone(),
                         None => return Err(IoError::other("no valid tls config.")),
                     };
-                    let fut = async move {
+
+                    let establish = async move {
+                        let (stream, _, mut extensions) = establish_inner.await?;
                         let ssl = Ssl::new(tls_acceptor.context()).map_err(|err|
                             IoError::other(err.to_string()))?;
                         let mut tls_stream = SslStream::new(ssl, stream).map_err(|err|
@@ -225,9 +229,15 @@ where
                         use std::pin::Pin;
                         Pin::new(&mut tls_stream).accept().await.map_err(|err|
                             IoError::other(err.to_string()))?;
-                        Ok(tls_stream) };
-                    let stream = HandshakeStream::new(fut);
-                    return Ok((stream, local_addr, remote_addr, Scheme::HTTPS));
+                        let tls_conn_info = TlsConnectionInfo {
+                            // TODO: insert peer certs once we support mtls with openssl
+                            peer_certificates: Vec::new(),
+                        };
+                        extensions.insert(tls_conn_info);
+                        Ok((tls_stream, Scheme::HTTPS, extensions))
+                    }.boxed();
+
+                    return Ok((local_addr, remote_addr, establish));
                 }
             }
         }
@@ -278,7 +288,8 @@ mod tests {
             tls_stream.write_i32(10).await.unwrap();
         });
 
-        let (mut stream, _, _, _) = acceptor.accept().await.unwrap();
+        let (_, _, establish) = acceptor.accept().await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 10);
     }
 }

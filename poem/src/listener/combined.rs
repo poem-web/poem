@@ -1,9 +1,11 @@
 use std::{
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
-use http::uri::Scheme;
+use futures_util::future::Either;
+use http::{Extensions, uri::Scheme};
+use pin_project_lite::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, Result as IoResult};
 
 use crate::{
@@ -37,6 +39,7 @@ impl<A: Listener, B: Listener> Listener for Combined<A, B> {
 
 impl<A: Acceptor, B: Acceptor> Acceptor for Combined<A, B> {
     type Io = CombinedStream<A::Io, B::Io>;
+    type EstablishFut = CombinedEstablishFuture<A::EstablishFut, B::EstablishFut>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.a
@@ -46,15 +49,53 @@ impl<A: Acceptor, B: Acceptor> Acceptor for Combined<A, B> {
             .collect()
     }
 
-    async fn accept(&mut self) -> IoResult<(Self::Io, LocalAddr, RemoteAddr, Scheme)> {
+    async fn accept(&mut self) -> IoResult<(LocalAddr, RemoteAddr, Self::EstablishFut)> {
         tokio::select! {
             res = self.a.accept() => {
-                let (stream, local_addr, remote_addr, scheme) = res?;
-                Ok((CombinedStream::A(stream), local_addr, remote_addr, scheme))
+                let (local_addr, remote_addr, establish) = res?;
+                let establish = CombinedEstablishFuture {
+                    inner: Either::Left(establish)
+                };
+                Ok((local_addr, remote_addr, establish))
             }
             res = self.b.accept() => {
-                let (stream, local_addr, remote_addr, scheme) = res?;
-                Ok((CombinedStream::B(stream), local_addr, remote_addr, scheme))
+                let (local_addr, remote_addr, establish) = res?;
+                let establish = CombinedEstablishFuture {
+                    inner: Either::Right(establish)
+                };
+                Ok((local_addr, remote_addr, establish))
+            }
+        }
+    }
+}
+
+pin_project! {
+    pub struct CombinedEstablishFuture<A, B> {
+        #[pin]
+        inner: Either<A, B>
+    }
+}
+
+impl<
+    A: Future<Output = IoResult<(IoA, Scheme, Extensions)>>,
+    B: Future<Output = IoResult<(IoB, Scheme, Extensions)>>,
+    IoA,
+    IoB,
+> Future for CombinedEstablishFuture<A, B>
+{
+    type Output = IoResult<(CombinedStream<IoA, IoB>, Scheme, Extensions)>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.project().inner.as_pin_mut() {
+            Either::Left(inner) => {
+                Poll::Ready(ready!(inner.poll(cx)).map(|(stream, scheme, extensions)| {
+                    (CombinedStream::A(stream), scheme, extensions)
+                }))
+            }
+            Either::Right(inner) => {
+                Poll::Ready(ready!(inner.poll(cx)).map(|(stream, scheme, extensions)| {
+                    (CombinedStream::B(stream), scheme, extensions)
+                }))
             }
         }
     }
@@ -144,10 +185,12 @@ mod tests {
             stream.write_i32(20).await.unwrap();
         });
 
-        let (mut stream, _, _, _) = acceptor.accept().await.unwrap();
+        let (_, _, establish) = acceptor.accept().await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 10);
 
-        let (mut stream, _, _, _) = acceptor.accept().await.unwrap();
+        let (_, _, establish) = acceptor.accept().await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 20);
     }
 }

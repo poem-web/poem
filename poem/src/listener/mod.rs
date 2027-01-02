@@ -4,8 +4,6 @@
 #[cfg_attr(docsrs, doc(cfg(feature = "acme-base")))]
 pub mod acme;
 mod combined;
-#[cfg(any(feature = "native-tls", feature = "rustls", feature = "openssl-tls"))]
-mod handshake_stream;
 #[cfg(feature = "native-tls")]
 mod native_tls;
 #[cfg(feature = "openssl-tls")]
@@ -26,13 +24,11 @@ use std::{
 };
 
 use futures_util::{Future, FutureExt, TryFutureExt, future::BoxFuture};
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, Result as IoResult};
 
 #[cfg(feature = "acme-base")]
 use self::acme::{AutoCert, AutoCertListener};
-#[cfg(any(feature = "native-tls", feature = "rustls", feature = "openssl-tls"))]
-pub use self::handshake_stream::HandshakeStream;
 #[cfg(feature = "native-tls")]
 pub use self::native_tls::{NativeTlsAcceptor, NativeTlsConfig, NativeTlsListener};
 #[cfg(feature = "openssl-tls")]
@@ -104,10 +100,25 @@ pub trait DynAcceptor: Send {
 
     /// Accepts a new incoming connection from this listener.
     ///
-    /// This function will yield once a new TCP connection is established. When
-    /// established, the corresponding IO stream and the remote peer’s
-    /// address will be returned.
-    fn accept(&mut self) -> BoxFuture<'_, IoResult<(BoxIo, LocalAddr, RemoteAddr, Scheme)>>;
+    /// Accepting a connections happens in 2 stages:
+    /// 1. `fn accept` will yield once a new TCP connection is established. When
+    ///    established, it returns the remote peer’s address and a continuation future.
+    /// 2. the continuation future finishes establishing a TLS connections in a per-connection task
+    ///    and will return the corresponding IO stream.
+    #[allow(
+        clippy::type_complexity,
+        reason = "undesirable to introduce type alias in public api"
+    )]
+    fn accept(
+        &mut self,
+    ) -> BoxFuture<
+        '_,
+        IoResult<(
+            LocalAddr,
+            RemoteAddr,
+            BoxFuture<'static, IoResult<(BoxIo, Scheme, Extensions)>>,
+        )>,
+    >;
 }
 
 /// A [`Acceptor`] wrapper used to implement [`DynAcceptor`].
@@ -120,11 +131,25 @@ impl<A: Acceptor> DynAcceptor for ToDynAcceptor<A> {
     }
 
     #[inline]
-    fn accept(&mut self) -> BoxFuture<'_, IoResult<(BoxIo, LocalAddr, RemoteAddr, Scheme)>> {
+    fn accept(
+        &mut self,
+    ) -> BoxFuture<
+        '_,
+        IoResult<(
+            LocalAddr,
+            RemoteAddr,
+            BoxFuture<'static, IoResult<(BoxIo, Scheme, Extensions)>>,
+        )>,
+    > {
         async move {
-            let (io, local_addr, remote_addr, scheme) = self.0.accept().await?;
-            let io = BoxIo::new(io);
-            Ok((io, local_addr, remote_addr, scheme))
+            let (local_addr, remote_addr, establish) = self.0.accept().await?;
+            let establish = async move {
+                let (io, scheme, extensions) = establish.await?;
+                let io = BoxIo::new(io);
+                Ok((io, scheme, extensions))
+            }
+            .boxed();
+            Ok((local_addr, remote_addr, establish))
         }
         .boxed()
     }
@@ -132,6 +157,7 @@ impl<A: Acceptor> DynAcceptor for ToDynAcceptor<A> {
 
 impl Acceptor for dyn DynAcceptor + '_ {
     type Io = BoxIo;
+    type EstablishFut = BoxFuture<'static, IoResult<(BoxIo, Scheme, Extensions)>>;
 
     #[inline]
     fn local_addr(&self) -> Vec<LocalAddr> {
@@ -139,7 +165,7 @@ impl Acceptor for dyn DynAcceptor + '_ {
     }
 
     #[inline]
-    async fn accept(&mut self) -> IoResult<(BoxIo, LocalAddr, RemoteAddr, Scheme)> {
+    async fn accept(&mut self) -> IoResult<(LocalAddr, RemoteAddr, Self::EstablishFut)> {
         DynAcceptor::accept(self).await
     }
 }
@@ -148,18 +174,22 @@ impl Acceptor for dyn DynAcceptor + '_ {
 pub trait Acceptor: Send {
     /// IO stream type.
     type Io: AsyncRead + AsyncWrite + Send + Unpin + 'static;
+    /// A future that finishes establishing an accepted connection.
+    type EstablishFut: Future<Output = IoResult<(Self::Io, Scheme, Extensions)>> + Send + 'static;
 
     /// Returns the local address that this listener is bound to.
     fn local_addr(&self) -> Vec<LocalAddr>;
 
     /// Accepts a new incoming connection from this listener.
     ///
-    /// This function will yield once a new TCP connection is established. When
-    /// established, the corresponding IO stream and the remote peer’s
-    /// address will be returned.
+    /// Accepting a connections happens in 2 stages:
+    /// 1. `fn accept` will yield once a new TCP connection is established. When
+    ///    established, it returns the remote peer’s address and a continuation future.
+    /// 2. the continuation future ([`Self::EstablishFut`]) finishes establishing
+    ///    a TLS connections in a per-connection task and will return the corresponding IO stream.
     fn accept(
         &mut self,
-    ) -> impl Future<Output = IoResult<(Self::Io, LocalAddr, RemoteAddr, Scheme)>> + Send;
+    ) -> impl Future<Output = IoResult<(LocalAddr, RemoteAddr, Self::EstablishFut)>> + Send;
 }
 
 /// An owned dynamically typed Acceptor for use in cases where you can’t
@@ -345,24 +375,26 @@ impl<T: Listener + Sized> Listener for Box<T> {
 
 impl<T: Acceptor + ?Sized> Acceptor for Box<T> {
     type Io = T::Io;
+    type EstablishFut = T::EstablishFut;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.as_ref().local_addr()
     }
 
-    async fn accept(&mut self) -> IoResult<(Self::Io, LocalAddr, RemoteAddr, Scheme)> {
+    async fn accept(&mut self) -> IoResult<(LocalAddr, RemoteAddr, Self::EstablishFut)> {
         self.as_mut().accept().await
     }
 }
 
 impl Acceptor for Infallible {
     type Io = BoxIo;
+    type EstablishFut = std::future::Ready<IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         vec![]
     }
 
-    async fn accept(&mut self) -> IoResult<(Self::Io, LocalAddr, RemoteAddr, Scheme)> {
+    async fn accept(&mut self) -> IoResult<(LocalAddr, RemoteAddr, Self::EstablishFut)> {
         unreachable!()
     }
 }

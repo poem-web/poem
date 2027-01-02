@@ -31,6 +31,7 @@ mod yaml;
 pub use headers;
 #[cfg(feature = "csrf")]
 mod csrf;
+mod tls_connection_info;
 mod typed_header;
 #[cfg(feature = "websocket")]
 #[cfg_attr(docsrs, doc(cfg(feature = "websocket")))]
@@ -69,6 +70,7 @@ pub use self::{
     query::Query,
     real_ip::RealIp,
     redirect::Redirect,
+    tls_connection_info::TlsConnectionInfo,
     typed_header::TypedHeader,
 };
 use crate::{
