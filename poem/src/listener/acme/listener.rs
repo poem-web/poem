@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures_util::{FutureExt, future::BoxFuture};
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use rcgen::{
     CertificateParams, CustomExtension, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256,
 };
@@ -214,7 +214,7 @@ pub struct AutoCertAcceptor<T> {
 
 impl<T: Acceptor> Acceptor for AutoCertAcceptor<T> {
     type Io = TlsStream<T::Io>;
-    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme)>>;
+    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.inner.local_addr()
@@ -226,9 +226,9 @@ impl<T: Acceptor> Acceptor for AutoCertAcceptor<T> {
         let acceptor = self.acceptor.clone();
 
         let establish = async move {
-            let (stream, _) = establish_inner.await?;
+            let (stream, _, extensions) = establish_inner.await?;
             let stream = acceptor.accept(stream).await?;
-            Ok((stream, Scheme::HTTPS))
+            Ok((stream, Scheme::HTTPS, extensions))
         }
         .boxed();
 

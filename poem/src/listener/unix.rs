@@ -4,7 +4,7 @@ use std::{
     path::Path,
 };
 
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use nix::unistd::{Gid, Uid, chown};
 use tokio::{
     io::Result as IoResult,
@@ -105,7 +105,7 @@ impl UnixAcceptor {
 
 impl Acceptor for UnixAcceptor {
     type Io = UnixStream;
-    type EstablishFut = std::future::Ready<IoResult<(Self::Io, Scheme)>>;
+    type EstablishFut = std::future::Ready<IoResult<(Self::Io, Scheme, Extensions)>>;
 
     #[inline]
     fn local_addr(&self) -> Vec<LocalAddr> {
@@ -118,7 +118,7 @@ impl Acceptor for UnixAcceptor {
         Ok((
             self.local_addr.clone(),
             RemoteAddr(addr.into()),
-            std::future::ready(Ok((stream, Scheme::HTTP))),
+            std::future::ready(Ok((stream, Scheme::HTTP, Extensions::new()))),
         ))
     }
 }
@@ -143,7 +143,7 @@ mod tests {
         });
 
         let (_, _, establish) = acceptor.accept().await.unwrap();
-        let (mut stream, _) = establish.await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 10);
 
         tokio::time::sleep(Duration::from_secs(1)).await;

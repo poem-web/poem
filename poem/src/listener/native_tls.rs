@@ -3,13 +3,13 @@ use futures_util::{
     future::BoxFuture,
     stream::{BoxStream, Chain, Pending},
 };
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use tokio::io::{Error as IoError, Result as IoResult};
 use tokio_native_tls::{TlsStream, native_tls::Identity};
 
 use crate::{
     listener::{Acceptor, IntoTlsConfigStream, Listener},
-    web::{LocalAddr, RemoteAddr},
+    web::{LocalAddr, RemoteAddr, TlsConnectionInfo},
 };
 
 /// Native TLS Config.
@@ -142,7 +142,7 @@ where
     T: Acceptor,
 {
     type Io = TlsStream<T::Io>;
-    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme)>>;
+    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.inner.local_addr()
@@ -176,9 +176,9 @@ where
                     };
 
                     let establish = async move {
-                        let (stream, _) = establish_inner.await?;
+                        let (stream, _, mut extensions) = establish_inner.await?;
                         let stream = tls_acceptor.accept(stream).map_err(|err| IoError::other(err.to_string())).await?;
-                        Ok((stream, Scheme::HTTPS))
+                        Ok((stream, Scheme::HTTPS, extensions))
                     }.boxed();
 
                     return Ok((local_addr, remote_addr, establish));
@@ -223,7 +223,7 @@ mod tests {
         });
 
         let (_, _, establish) = acceptor.accept().await.unwrap();
-        let (mut stream, _) = establish.await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 10);
     }
 }

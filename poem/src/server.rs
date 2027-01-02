@@ -13,7 +13,7 @@ use std::{
 };
 
 use futures_util::FutureExt;
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use hyper::body::Incoming;
 use hyper_util::server::conn::auto::{self, Http2Builder};
 use pin_project_lite::pin_project;
@@ -429,7 +429,7 @@ struct ConnectionOptions<EstablishFut> {
 async fn serve_connection<Io, EstablishFut>(opts: ConnectionOptions<EstablishFut>)
 where
     Io: AsyncRead + AsyncWrite + Send + Unpin + 'static,
-    EstablishFut: Future<Output = IoResult<(Io, Scheme)>> + Send + 'static,
+    EstablishFut: Future<Output = IoResult<(Io, Scheme, Extensions)>> + Send + 'static,
 {
     let ConnectionOptions {
         establish_fut,
@@ -446,11 +446,11 @@ where
 
     let connection_shutdown_token = CancellationToken::new();
 
-    let (socket, scheme) = tokio::select! {
+    let (socket, scheme, extensions) = tokio::select! {
         res = establish_fut => {
             match res {
-                Ok((socket, scheme)) => {
-                    (socket, scheme)
+                Ok((socket, scheme, extensions)) => {
+                    (socket, scheme, extensions)
                 },
                 Err(_) => {
                     // Connection establishment errors are ignored
@@ -470,11 +470,12 @@ where
     let service = hyper::service::service_fn({
         let remote_addr = remote_addr.clone();
 
-        move |req: http::Request<Incoming>| {
+        move |mut req: http::Request<Incoming>| {
             let ep = ep.clone();
             let local_addr = local_addr.clone();
             let remote_addr = remote_addr.clone();
             let scheme = scheme.clone();
+            req.extensions_mut().extend(extensions.clone());
             async move {
                 Ok::<http::Response<_>, Infallible>(
                     ep.get_response((req, local_addr, remote_addr, scheme).into())

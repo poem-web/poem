@@ -1,11 +1,12 @@
 use std::{collections::HashMap, sync::Arc};
 
+use bytes::Bytes;
 use futures_util::{
     FutureExt, Stream, StreamExt,
     future::BoxFuture,
     stream::{BoxStream, Chain, Pending},
 };
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use tokio::io::{Error as IoError, Result as IoResult};
 use tokio_rustls::{
     rustls::{
@@ -21,7 +22,7 @@ use tokio_rustls::{
 
 use crate::{
     listener::{Acceptor, IntoTlsConfigStream, Listener},
-    web::{LocalAddr, RemoteAddr},
+    web::{LocalAddr, RemoteAddr, TlsConnectionInfo},
 };
 
 #[cfg_attr(docsrs, doc(cfg(feature = "rustls")))]
@@ -400,7 +401,7 @@ where
     T: Acceptor,
 {
     type Io = TlsStream<T::Io>;
-    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme)>>;
+    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.inner.local_addr()
@@ -435,9 +436,9 @@ where
                     };
 
                     let establish = async move {
-                        let (stream, _) = establish_inner.await?;
+                        let (stream, _, mut extensions) = establish_inner.await?;
                         let stream = tls_acceptor.accept(stream).await?;
-                        Ok((stream, Scheme::HTTPS))
+                        Ok((stream, Scheme::HTTPS, extensions))
                     }.boxed();
 
                     return Ok((local_addr, remote_addr, establish));
@@ -502,7 +503,7 @@ mod tests {
         });
 
         let (_, _, establish) = acceptor.accept().await.unwrap();
-        let (mut stream, _) = establish.await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 10);
     }
 
@@ -608,7 +609,7 @@ mod tests {
             let server = async {
                 for expected_success in [true, false] {
                     let (_, _, establish) = acceptor.accept().await.unwrap();
-                    let (mut stream, _) = establish.await.unwrap();
+                    let (mut stream, _, _) = establish.await.unwrap();
                     assert_eq!(stream.read_i32().await.is_ok(), expected_success);
                 }
             };

@@ -4,7 +4,7 @@ use std::{
 };
 
 use futures_util::future::Either;
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use pin_project_lite::pin_project;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, Result as IoResult};
 
@@ -77,22 +77,26 @@ pin_project! {
 }
 
 impl<
-    A: Future<Output = IoResult<(IoA, Scheme)>>,
-    B: Future<Output = IoResult<(IoB, Scheme)>>,
+    A: Future<Output = IoResult<(IoA, Scheme, Extensions)>>,
+    B: Future<Output = IoResult<(IoB, Scheme, Extensions)>>,
     IoA,
     IoB,
 > Future for CombinedEstablishFuture<A, B>
 {
-    type Output = IoResult<(CombinedStream<IoA, IoB>, Scheme)>;
+    type Output = IoResult<(CombinedStream<IoA, IoB>, Scheme, Extensions)>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.project().inner.as_pin_mut() {
-            Either::Left(inner) => Poll::Ready(
-                ready!(inner.poll(cx)).map(|(stream, scheme)| (CombinedStream::A(stream), scheme)),
-            ),
-            Either::Right(inner) => Poll::Ready(
-                ready!(inner.poll(cx)).map(|(stream, scheme)| (CombinedStream::B(stream), scheme)),
-            ),
+            Either::Left(inner) => {
+                Poll::Ready(ready!(inner.poll(cx)).map(|(stream, scheme, extensions)| {
+                    (CombinedStream::A(stream), scheme, extensions)
+                }))
+            }
+            Either::Right(inner) => {
+                Poll::Ready(ready!(inner.poll(cx)).map(|(stream, scheme, extensions)| {
+                    (CombinedStream::B(stream), scheme, extensions)
+                }))
+            }
         }
     }
 }
@@ -182,11 +186,11 @@ mod tests {
         });
 
         let (_, _, establish) = acceptor.accept().await.unwrap();
-        let (mut stream, _) = establish.await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 10);
 
         let (_, _, establish) = acceptor.accept().await.unwrap();
-        let (mut stream, _) = establish.await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 20);
     }
 }

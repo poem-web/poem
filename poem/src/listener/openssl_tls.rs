@@ -8,7 +8,7 @@ use futures_util::{
     future::BoxFuture,
     stream::{BoxStream, Chain, Pending},
 };
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use openssl::{
     pkey::PKey,
     ssl::{Ssl, SslAcceptor, SslAcceptorBuilder, SslFiletype, SslMethod, SslRef},
@@ -20,7 +20,7 @@ use tokio_util::either::Either;
 
 use crate::{
     listener::{Acceptor, IntoTlsConfigStream, Listener},
-    web::{LocalAddr, RemoteAddr},
+    web::{LocalAddr, RemoteAddr, TlsConnectionInfo},
 };
 
 /// Openssl configuration contains certificate's chain and private key.
@@ -187,7 +187,7 @@ where
     T: Acceptor,
 {
     type Io = SslStream<T::Io>;
-    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme)>>;
+    type EstablishFut = BoxFuture<'static, IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         self.inner.local_addr()
@@ -221,7 +221,7 @@ where
                     };
 
                     let establish = async move {
-                        let (stream, _) = establish_inner.await?;
+                        let (stream, _, mut extensions) = establish_inner.await?;
                         let ssl = Ssl::new(tls_acceptor.context()).map_err(|err|
                             IoError::other(err.to_string()))?;
                         let mut tls_stream = SslStream::new(ssl, stream).map_err(|err|
@@ -229,7 +229,7 @@ where
                         use std::pin::Pin;
                         Pin::new(&mut tls_stream).accept().await.map_err(|err|
                             IoError::other(err.to_string()))?;
-                        Ok((tls_stream, Scheme::HTTPS))
+                        Ok((tls_stream, Scheme::HTTPS, extensions))
                     }.boxed();
 
                     return Ok((local_addr, remote_addr, establish));
@@ -284,7 +284,7 @@ mod tests {
         });
 
         let (_, _, establish) = acceptor.accept().await.unwrap();
-        let (mut stream, _) = establish.await.unwrap();
+        let (mut stream, _, _) = establish.await.unwrap();
         assert_eq!(stream.read_i32().await.unwrap(), 10);
     }
 }

@@ -24,7 +24,7 @@ use std::{
 };
 
 use futures_util::{Future, FutureExt, TryFutureExt, future::BoxFuture};
-use http::uri::Scheme;
+use http::{Extensions, uri::Scheme};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf, Result as IoResult};
 
 #[cfg(feature = "acme-base")]
@@ -116,7 +116,7 @@ pub trait DynAcceptor: Send {
         IoResult<(
             LocalAddr,
             RemoteAddr,
-            BoxFuture<'static, IoResult<(BoxIo, Scheme)>>,
+            BoxFuture<'static, IoResult<(BoxIo, Scheme, Extensions)>>,
         )>,
     >;
 }
@@ -138,15 +138,15 @@ impl<A: Acceptor> DynAcceptor for ToDynAcceptor<A> {
         IoResult<(
             LocalAddr,
             RemoteAddr,
-            BoxFuture<'static, IoResult<(BoxIo, Scheme)>>,
+            BoxFuture<'static, IoResult<(BoxIo, Scheme, Extensions)>>,
         )>,
     > {
         async move {
             let (local_addr, remote_addr, establish) = self.0.accept().await?;
             let establish = async move {
-                let (io, scheme) = establish.await?;
+                let (io, scheme, extensions) = establish.await?;
                 let io = BoxIo::new(io);
-                Ok((io, scheme))
+                Ok((io, scheme, extensions))
             }
             .boxed();
             Ok((local_addr, remote_addr, establish))
@@ -157,7 +157,7 @@ impl<A: Acceptor> DynAcceptor for ToDynAcceptor<A> {
 
 impl Acceptor for dyn DynAcceptor + '_ {
     type Io = BoxIo;
-    type EstablishFut = BoxFuture<'static, IoResult<(BoxIo, Scheme)>>;
+    type EstablishFut = BoxFuture<'static, IoResult<(BoxIo, Scheme, Extensions)>>;
 
     #[inline]
     fn local_addr(&self) -> Vec<LocalAddr> {
@@ -175,7 +175,7 @@ pub trait Acceptor: Send {
     /// IO stream type.
     type Io: AsyncRead + AsyncWrite + Send + Unpin + 'static;
     /// A future that finishes establishing an accepted connection.
-    type EstablishFut: Future<Output = IoResult<(Self::Io, Scheme)>> + Send + 'static;
+    type EstablishFut: Future<Output = IoResult<(Self::Io, Scheme, Extensions)>> + Send + 'static;
 
     /// Returns the local address that this listener is bound to.
     fn local_addr(&self) -> Vec<LocalAddr>;
@@ -388,7 +388,7 @@ impl<T: Acceptor + ?Sized> Acceptor for Box<T> {
 
 impl Acceptor for Infallible {
     type Io = BoxIo;
-    type EstablishFut = std::future::Ready<IoResult<(Self::Io, Scheme)>>;
+    type EstablishFut = std::future::Ready<IoResult<(Self::Io, Scheme, Extensions)>>;
 
     fn local_addr(&self) -> Vec<LocalAddr> {
         vec![]
